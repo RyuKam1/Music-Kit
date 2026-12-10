@@ -7,7 +7,7 @@ This version supports downloading music from Youtube and Sptotify, album covers 
  
 ## What you need
  
-- Python 3.10+ (you're on 3.15, so you're good)
+- Python 3.10+
 - **FFmpeg** installed and available in your PATH (yt-dlp and spotdl both need it)
   - Windows: `winget install ffmpeg`, then restart your terminal
   - Check with `ffmpeg -version`
