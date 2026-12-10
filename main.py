@@ -3,9 +3,10 @@
 Music Kit, which the user will use for doing all sorts of things that involve music:
 #Tidal, Tiktok and Facebook are bonus
 - Downloading music from different sources: Youtube, Spotify, Soundcloud, Apple Music,
-- Changing Music format
-- Redownloading already existing songs if something needs to be replaced
-- Clean UI
+- Searching available with links and song names
+- Changing Music format #TODO
+- Redownloading already existing songs if something needs to be replaced #TODO
+- Clean UI #TODO
 - More will be added as my imagination or needs kick in 💪
 
 """
@@ -194,10 +195,11 @@ def ytDownload(quality, fileForm, link):
 
     ytdl_opts = {
         "format": "bestaudio/best",
-        "ignoreerrors": "only_download",  # skip dead videos instead of crashing
+        'default_search': 'ytsearch',
+        "ignoreerrors": "only_download",
         "noplaylist": singleDownload,
         "writethumbnail": True,
-        "quiet": True,        # so yt-dlp doesn't garble the spinner
+        "quiet": True,
         "no_warnings": True,
         "outtmpl": str(output_folder / "%(title)s - %(uploader)s.%(ext)s"),
         "postprocessors": [
@@ -215,7 +217,10 @@ def ytDownload(quality, fileForm, link):
         try:
             with yt_dlp.YoutubeDL(ytdl_opts) as ytdl:
                 ytdl.add_post_processor(LyricsPP(ytdl), when="after_move")
-                ytdl.download([link])
+                if "www.youtube.com" not in link:
+                    ytdl.download([f"ytsearch1:{link}"])
+                else:
+                    ytdl.download([link])
 
             sp.text = "Finishing lyrics..."
             pool.shutdown(wait=True)  # only waits for the last few stragglers
@@ -284,10 +289,14 @@ selected = questionary.select(
 if selected == "Youtube":
 
     print("Quality, Format, Link/Name (Don't mess up the spelling)")
-    qualityS, form, link = input(">> ").split()
-    quality = int(qualityS)
+    thing = input(">> ").strip()
+    parts = thing.split(maxsplit=2)
 
-    ytDownload(quality, form, link)
+    quality = int(parts[0])
+    form = parts[1]
+    query = parts[2]
+
+    ytDownload(quality, form, query)
 
 elif selected == "Spotify":
 
