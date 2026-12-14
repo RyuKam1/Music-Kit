@@ -41,61 +41,69 @@ format_profiles = {
 }
 
 
-def convert(target_format: str) -> str | None:
+def convert(target_format: str) -> list[str]:
     if not target_format:
-        return None
+        return []
 
     fmt = target_format.lstrip(".").lower()
     if fmt not in format_profiles:
         print(f"Unsupported format: {fmt}")
-        return None
+        return []
 
     all_exts = " ".join(f"*.{ext}" for ext in format_profiles)
-    dynamic_filetypes = [("Supported Audio", all_exts)] + [
+    fileTypes = [("Supported Audio", all_exts)] + [
         (f"{ext.upper()} files", f"*.{ext}") for ext in format_profiles
     ]
 
     root = tk.Tk()
     root.withdraw()
-    root.attributes("-topmost", True)  # Keeps the dialog from opening behind your terminal
-    file_path = filedialog.askopenfilename(
-        title="Select an audio file",
-        filetypes=dynamic_filetypes
+    root.attributes("-topmost", True)
+    filePaths = filedialog.askopenfilenames(
+        title="Select audio file(s)",
+        filetypes=fileTypes
     )
     root.destroy()
 
-    if not file_path:
+    if not filePaths:
         print("No file selected.")
-        return None
+        return []
 
-    src = Path(file_path)
-    output_ext = "m4a" if fmt == "alac" else fmt
-    dst = src.with_suffix(f".{output_ext}")
+    converted_files = []
+    total = len(filePaths)
 
-    if dst == src:
-        dst = src.with_name(f"{src.stem}_converted.{output_ext}")
+    for idx, filePath in enumerate(filePaths, start=1):
+        src = Path(filePath)
+        output_ext = "m4a" if fmt == "alac" else fmt
+        dst = src.with_suffix(f".{output_ext}")
 
-    cmd = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel", "error",
-        "-y",
-        "-i", str(src),
-        *format_profiles[fmt],
-        str(dst)
-    ]
+        if dst == src:
+            dst = src.with_name(f"{src.stem}_converted.{output_ext}")
 
-    try:
-        with yaspin(text="Converting...", color="green") as sp:
-            subprocess.run(cmd, check=True)
-            sp.ok("✔")
-        print(f"Saved to: {dst}")
-        return str(dst)
-    except FileNotFoundError:
-        print("Error: ffmpeg is not installed or not in PATH.")
-    except subprocess.CalledProcessError:
-        print("Conversion failed.")
-    return None
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-y",
+            "-i", str(src),
+            *format_profiles[fmt],
+            str(dst)
+        ]
+
+        try:
+            with yaspin(text=f"[{idx}/{total}] Converting {src.name}...", color="green") as sp:
+                subprocess.run(cmd, check=True)
+                sp.ok("✔")
+            print(f"Saved to: {dst}")
+            converted_files.append(str(dst))
+        except FileNotFoundError:
+            print("Error: ffmpeg is not installed or not in PATH.")
+            return []  # Exit immediately since FFmpeg won't work for remaining files
+        except subprocess.CalledProcessError:
+            print(f"Conversion failed for: {src.name}")
+            # Continues to the next file instead of aborting the whole batch
+
+    return converted_files
+
 
 
 def converterMenu() -> None:
