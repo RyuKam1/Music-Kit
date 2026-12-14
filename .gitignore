@@ -1,0 +1,22 @@
+# 1. Write a clean UTF-8 .gitignore file directly from PowerShell
+Set-Content -Path .gitignore -Encoding UTF8 -Value @"
+.env
+.env.*
+*.env
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+OutputAudio/
+outputAudio/
+"@
+
+# 2. Unstage everything currently in the staging area
+git reset
+
+# 3. Re-add everything now that .gitignore is properly encoded and saved
+git add .
+
+# 4. Check status — OutputAudio and __pycache__ should be completely gone
+git status
