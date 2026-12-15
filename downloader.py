@@ -11,6 +11,10 @@ Music Kit, which the user will use for doing all sorts of things that involve mu
 
 """
 
+from prompt_toolkit.validation import Validator, ValidationError
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.application import get_app
+from prompt_toolkit import prompt
 import asyncio
 
 # Fix for Python 3.14+ / 3.15: ensure a current event loop exists in MainThread
@@ -45,6 +49,137 @@ load_dotenv(dotenv_path=".env.local")
 
 
 _spotdl = None
+
+
+QUALITIES = {
+    "320": "max (recommended)",
+    "256": "great",
+    "192": "good",
+    "128": "small files",
+    "0": "use with flac / alac / wav",
+}
+
+# name: (description, lossy?)
+YT_FORMATS = {
+    "mp3": ("MP3", True),
+    "m4a": ("AAC in .m4a", True),
+    "aac": ("raw AAC, weak tag support", True),
+    "opus": ("Opus", True),
+    "vorbis": ("Ogg Vorbis (.ogg)", True),
+    "flac": ("FLAC", False),
+    "alac": ("Apple Lossless (.m4a)", False),
+    "wav": ("PCM, huge, few tags", False),
+}
+
+SPOTIFY_FORMATS = {
+    "mp3": ("MP3", True),
+    "m4a": ("AAC in .m4a", True),
+    "opus": ("Opus", True),
+    "ogg": ("Ogg Vorbis", True),
+    "flac": ("FLAC", False),
+    "wav": ("PCM, huge, few tags", False),
+}
+
+SOURCES = {"Youtube": YT_FORMATS, "Spotify": SPOTIFY_FORMATS}
+# yt-dlp's 0-10 scale only works for these
+VBR_OK = {"mp3", "m4a", "aac", "vorbis"}
+HELP = ("-h", "-help", "help")
+
+HINTS = [
+    "Step 1/3: quality, e.g. 320. Tab for options, -h for help",
+    "Step 2/3: format, e.g. mp3. Tab for options",
+    "Step 3/3: paste a link or type a song name, then Enter",
+]
+
+
+def word_index(text):
+    return len(text.split(" ")) - 1  # which word the cursor is on
+
+
+class QueryCompleter(Completer):
+    def __init__(self, formats):
+        self.formats = formats
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        pos = word_index(text)
+        current = text.split(" ")[-1].lower()
+
+        if pos == 0:
+            options = QUALITIES
+        elif pos == 1:
+            options = {k: v[0] for k, v in self.formats.items()}
+        else:
+            options = {}
+
+        for opt, desc in options.items():
+            if opt.startswith(current):
+                yield Completion(opt, start_position=-len(current), display_meta=desc)
+
+
+class QueryValidator(Validator):
+    def __init__(self, source):
+        self.source = source
+        self.formats = SOURCES[source]
+
+    def validate(self, document):
+        text = document.text.strip()
+        if text.lower() in HELP:
+            return
+
+        parts = text.split(maxsplit=2)
+        if len(parts) < 3:
+            raise ValidationError(message="Need 3 things: quality format link  (or -h for help)",
+                                  cursor_position=len(document.text))
+        q, f, _ = parts
+        f = f.lower()
+
+        if f not in self.formats:
+            raise ValidationError(message=f"'{f}' isn't supported on {self.source}. Try: " + ", ".join(self.formats),
+                                  cursor_position=len(q) + 1)
+        if not q.isdigit():
+            raise ValidationError(message=f"'{q}' isn't a number. Try 320",
+                                  cursor_position=0)
+
+        lossy = self.formats[f][1]
+        if not lossy:
+            return  # lossless ignores quality, any number is fine
+
+        q = int(q)
+        vbr = self.source == "Youtube" and f in VBR_OK and q <= 10
+        if not (32 <= q <= 320 or vbr):
+            hint = "32-320 kbps"
+            if self.source == "Youtube" and f in VBR_OK:
+                hint += ", or 0-10 VBR (0 = best)"
+            raise ValidationError(message=f"Quality for {f}: {hint}",
+                                  cursor_position=0)
+
+
+def toolbar():
+    text = get_app().current_buffer.text
+    return HINTS[min(word_index(text), 2)]
+
+
+def ask_query(source):
+    while True:
+        try:
+            line = prompt(
+                ">> ",
+                completer=QueryCompleter(SOURCES[source]),
+                complete_while_typing=True,
+                validator=QueryValidator(source),
+                validate_while_typing=False,  # only check on Enter, don't nag mid-typing
+                bottom_toolbar=toolbar,
+            )
+        except (KeyboardInterrupt, EOFError):
+            return None
+
+        if line.strip().lower() in HELP:
+            printHelp(source)
+            continue  # show help, then ask again
+
+        q, f, link = line.strip().split(maxsplit=2)
+        return int(q), f.lower(), link
 
 
 def load_spotdl():
@@ -125,6 +260,46 @@ def embed_lyrics(path, lyrics):
 
     audio.save()
     return True
+
+
+def printHelp(source):
+    formats = SOURCES[source]
+
+    print(f"""
+
+SYNTAX:
+    <quality> <format> <URL or song name>
+
+
+SUPPORTED DOWNLOAD FORMATS ({source}):
+""")
+    for name, (desc, lossy) in formats.items():
+        print(f"  {name:<10}{desc:<30}{'Lossy' if lossy else 'Lossless'}")
+
+    print("""
+QUALITY:
+
+  320       320 kbps
+  256       256 kbps
+  192       192 kbps
+  128       128 kbps
+
+  For FLAC, ALAC and WAV, quality is ignored.
+  Use 0 as the quality placeholder.
+""")
+    if source == "Youtube":
+        print("""  MP3, M4A, AAC and Vorbis also support quality values from 0 to 10.
+  Lower is better. You can also specify a bitrate.
+""")
+
+    print("""NOTE:
+
+  Higher bitrate cannot restore missing source quality.
+  Lossless formats do not improve an already-lossy source.
+  Artwork support varies between formats.
+
+=========================================================
+""")
 
 
 def ytDownload(quality, fileForm, link):
@@ -210,17 +385,19 @@ def ytDownload(quality, fileForm, link):
             {"key": "FFmpegMetadata"},
             {"key": "EmbedThumbnail"},
         ],
-        # "postprocessor_args": { ... }  <- your note, untouched
+        # "postprocessor_args": {
+        #     "thumbnailsconvertor": ["-vf", "crop='min(iw,ih)':'min(iw,ih)'"], ## This turns album cover into square image, enabled in the future as selectable feature
+        # },
     }
 
     with sp:
         try:
             with yt_dlp.YoutubeDL(ytdl_opts) as ytdl:
                 ytdl.add_post_processor(LyricsPP(ytdl), when="after_move")
-                if "www.youtube.com" not in link:
-                    ytdl.download([f"ytsearch1:{link}"])
-                else:
-                    ytdl.download([link])
+                # links of any kind (youtu.be, music.youtube.com...) go straight in, anything else is a search
+                target = link if link.startswith(
+                    "http") else f"ytsearch1:{link}"
+                ytdl.download([target])
 
             sp.text = "Finishing lyrics..."
             pool.shutdown(wait=True)  # only waits for the last few stragglers
@@ -241,7 +418,9 @@ def spotiDownload(quality, fileForm, link):
     spotdl = load_spotdl()
 
     spotdl.downloader.settings["format"] = fileForm.lower()
-    spotdl.downloader.settings["bitrate"] = f"{quality}k"
+    # lossless formats get no bitrate flag at all
+    lossy = SPOTIFY_FORMATS[fileForm.lower()][1]
+    spotdl.downloader.settings["bitrate"] = f"{quality}k" if lossy else None
 
     def download(song):
         spotdl.downloader.settings["lyrics_providers"] = [
@@ -288,29 +467,44 @@ def downloaderMenu():
     if selected == "Youtube":
 
         print("Quality, Format, Link/Name (Don't mess up the spelling)")
-        thing = input(">> ").strip()
-        parts = thing.split(maxsplit=2)
+        print("Type -help if you are stuck")
+        # thing = input(">> ").strip()
+        # if thing == "-help":
+        #     printHelp()
+        # else:
+        #     parts = thing.split(maxsplit=2)
 
-        quality = int(parts[0])
-        form = parts[1]
-        query = parts[2]
-
-        ytDownload(quality, form, query)
+        #     quality = int(parts[0])
+        #     form = parts[1]
+        #     query = parts[2]
+        params = ask_query(selected)
+        if params:
+            quality, form, link = params
+            ytDownload(quality, form, link)
 
     elif selected == "Spotify":
 
         print("Quality, Format, Link/Name (Don't mess up the spelling)")
-        thing = input(">> ").strip()
-        parts = thing.split(maxsplit=2)
+        print("Type -help if you are stuck")
+        # thing = input(">> ").strip()
 
-        quality = int(parts[0])
-        form = parts[1]
-        query = parts[2]
+        # if thing == "-help":
+        #     printHelp()
+        # else:
 
-        spotiDownload(quality, form, query)
-        # print(f"Int: {quality}")
-        # print(f"String 1: {form}")
-        # print(f"Rest: {query}")
+        #     parts = thing.split(maxsplit=2)
+
+        #     quality = int(parts[0])
+        #     form = parts[1]
+        #     query = parts[2]
+        params = ask_query(selected)
+        if params:
+            quality, form, link = params
+
+            spotiDownload(quality, form, link)
+            # print(f"Int: {quality}")
+            # print(f"String 1: {form}")
+            # print(f"Rest: {query}")
 
     elif selected == "Exit" or selected is None:
         # print("Goodbye!")
