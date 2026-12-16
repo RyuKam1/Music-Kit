@@ -430,7 +430,9 @@ def spotiDownload(quality, fileForm, link):
         asyncio.set_event_loop(loop)
         spotdl.downloader.loop = loop
 
-        _, path = spotdl.download(song)
+        with yaspin(text="Downloading...", color="green") as sp:
+            _, path = spotdl.download(song)
+            sp.ok("✔")
         print(f"Saved to: {path}")
 
         spotdl.downloader.settings["lyrics_providers"] = []
@@ -449,9 +451,8 @@ def spotiDownload(quality, fileForm, link):
         print(f"{', '.join(song.artists)} - {song.name}")
         if not questionary.confirm("Download This?").ask():
             return
-
+    
     download(song)
-
 
 def downloaderMenu():
 
