@@ -507,12 +507,8 @@ def convert(target_format: str) -> list[str]:
             failed_files.append(src.name)
 
     # Display batch summary.
-    print("\n" + "=" * 40)
-    print("CONVERSION SUMMARY")
-    print("=" * 40)
-    print(f"Total files: {total}")
-    print(f"Successful: {len(converted_files)}")
-    print(f"Failed: {len(failed_files)}")
+    # print(f"Successful: {len(converted_files)}")
+    # print(f"Failed: {len(failed_files)}")
 
     if failed_files:
         print("\nFailed files:")

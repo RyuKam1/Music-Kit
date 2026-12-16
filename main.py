@@ -1,14 +1,19 @@
-import converter
-import downloader
-import questionary
+import bootstrap
+print("\n Loading... \n ")
+bootstrap.run()
 
-print("\n Download music with Music Kit \n ")
+# continue importing after bootstrap is success
+import questionary
+import downloader
+import converter
+
+print("\n Music Kit \n ")
 
 options = ["Music Downloader", "Format Converter", "Redownloader", "Exit"]
 
 while True:
     selected = questionary.select(
-        "Choose an option:",
+        "What would you like to do? Choose an option:",
         choices=options,
         # pointer="👉"
         pointer="➜ "
@@ -19,6 +24,8 @@ while True:
             downloader.downloaderMenu()
         elif selected == "Format Converter":
             converter.converterMenu()
+        elif selected == "Redownloader":
+            print("This will be coming in the new update")
 
     else:
         print("Bye!")
