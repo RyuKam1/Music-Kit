@@ -142,6 +142,7 @@ YouTube and Spotify downloads go to `OutputAudio/` next to `Music Kit.bat`, rega
 ## Coming Soon
 
 Other platforms, such as SoundCloud and Apple Music.
+Audio export from social media platforms.
 Metadata and cover editor.
 Media player, and visualizer.
 Custom sorting for songs.
