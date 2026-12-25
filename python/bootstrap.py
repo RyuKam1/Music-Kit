@@ -65,15 +65,6 @@ def setupTool(name):
     if shutil.which(name):
         return True
 
-    from spotdl.utils.ffmpeg import get_spotdl_path
-
-    folder = str(get_spotdl_path())
-    path = os.environ.get("PATH", "")
-    if folder not in path.split(os.pathsep):
-        os.environ["PATH"] = folder + os.pathsep + path
-    if shutil.which(name):
-        return True
-
     print(f"{name} not found, downloading it (one time only)...")
     try:
         if name == "ffmpeg":
@@ -88,12 +79,21 @@ def setupTool(name):
     return shutil.which(name) is not None
 
 
-def run():
-    installLibs()
+def setupTools(loading):
+    if shutil.which("ffmpeg") and shutil.which("deno"):
+        return
 
-    if not setupTool("ffmpeg"):
-        print("Couldn't set up FFmpeg. Check your internet, or install it yourself (winget install ffmpeg).")
-        sys.exit(1)
+    from spotdl.utils.ffmpeg import get_spotdl_path
 
-    if not setupTool("deno"):
-        print("Couldn't set up Deno, YouTube downloads might be unreliable. Continuing anyway...\n")
+    folder = str(get_spotdl_path())
+    path = os.environ.get("PATH", "")
+    if folder not in path.split(os.pathsep):
+        os.environ["PATH"] = folder + os.pathsep + path
+
+    if not shutil.which("ffmpeg") or not shutil.which("deno"):
+        with loading.paused():
+            if not setupTool("ffmpeg"):
+                print("Couldn't set up FFmpeg. Check your internet, or install it yourself (winget install ffmpeg).")
+                sys.exit(1)
+            if not setupTool("deno"):
+                print("Couldn't set up Deno, YouTube downloads might be unreliable. Continuing anyway...\n")

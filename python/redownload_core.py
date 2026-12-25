@@ -1,19 +1,20 @@
 import json
 import os
-import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Event
-from urllib.parse import parse_qs, urlsplit
 
 import mutagen
 from rapidfuzz import fuzz
 
 import downloader
-from song_match import BATCH_THRESHOLD, REMASTER, SINGLE_THRESHOLD, VERSIONS, clean_name, normalize
+from download_queue import with_retries
+from settings import Preferences
+from song_match import (BATCH_THRESHOLD, REMASTER, SINGLE_THRESHOLD, VERSIONS, YT_OPTIONS,
+                        Match, clean_name, normalize, youtube_entries)
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class Settings:
     mode: str
     codec: str = "mp3"
     quality: int = 320
+    prefs: Preferences = field(default_factory=Preferences)
 
 
 @dataclass(frozen=True)
@@ -45,19 +47,6 @@ class Song:
             if key and key not in seen:
                 seen.add(key)
                 yield term
-
-
-@dataclass(frozen=True)
-class Match:
-    video_id: str
-    title: str
-    channel: str
-    duration: float
-    score: int
-
-    @property
-    def url(self):
-        return f"https://www.youtube.com/watch?v={self.video_id}"
 
 
 @dataclass
@@ -162,48 +151,20 @@ def score_match(song, entry):
     return Match(entry["id"], title, channel, duration, score)
 
 
-def youtube_url(text):
-    if not re.match(r"^https?://", text, re.I):
-        return None
-    parts = urlsplit(text)
-    host = (parts.hostname or "").removeprefix("www.")
-    if host == "youtu.be":
-        video_id = parts.path.strip("/")
-    elif host in ("youtube.com", "music.youtube.com", "m.youtube.com"):
-        if parts.path == "/watch":
-            video_id = parse_qs(parts.query).get("v", [""])[0]
-        else:
-            video_id = re.sub(r"^/(?:shorts|embed|live)/", "", parts.path)
-    else:
-        video_id = ""
-    if not re.fullmatch(r"[\w-]{11}", video_id, re.ASCII):
-        raise ValueError("Paste a YouTube video link or enter a song name.")
-    return f"https://www.youtube.com/watch?v={video_id}"
-
-
-YT_OPTIONS = {
-    "quiet": True, "no_warnings": True, "logger": downloader.QuietLogger(),
-    "noplaylist": True, "socket_timeout": 12, "retries": 1, "extractor_retries": 1,
-}
-
-
 def search_youtube(query, song):
-    import yt_dlp
-
-    url = youtube_url(query)
-    with yt_dlp.YoutubeDL({**YT_OPTIONS, "extract_flat": "in_playlist"}) as client:
-        result = client.extract_info(url or f"ytsearch5:{query}", download=False)
-    entries = [result] if url else result.get("entries", [])
-    return [score_match(song, entry) for entry in entries
-            if entry and entry.get("id") and entry.get("title") and not entry.get("is_live")]
+    return [score_match(song, entry) for entry in youtube_entries(query)]
 
 
-def find_matches(job, stop, manual="", threshold=BATCH_THRESHOLD):
+def find_matches(job, stop, manual="", threshold=BATCH_THRESHOLD, retries=0):
+    def search(text):
+        return with_retries(lambda: search_youtube(text, job.song), retries, stop,
+                            lambda message: setattr(job, "progress", message))
+
     queries = list(job.song.queries())
     found = {m.video_id: m for m in job.matches if m.video_id not in job.rejected}
     if manual:
         job.progress = "Searching manually"
-        results = search_youtube(manual, job.song)
+        results = search(manual)
         if not results:
             job.message = "No manual results. Try another name or video link."
             return
@@ -212,7 +173,7 @@ def find_matches(job, stop, manual="", threshold=BATCH_THRESHOLD):
     else:
         while job.next_query < len(queries) and not stop.is_set():
             job.progress = f"Searching {job.next_query + 1}/{len(queries)}"
-            results = search_youtube(queries[job.next_query], job.song)
+            results = search(queries[job.next_query])
             job.next_query += 1
             for match in results:
                 if match.video_id not in job.rejected:
@@ -230,7 +191,8 @@ def download_track(job, settings, folder, stop):
 
     paths = []
     template = str(folder).replace("%", "%%") + os.sep + "track.%(ext)s"
-    options = downloader.youtube_audio_options(settings.quality, settings.codec, template)
+    options = downloader.youtube_audio_options(settings.quality, settings.codec, template,
+                                               artwork=settings.prefs.artwork)
     options.update(YT_OPTIONS, progress_hooks=[progress], post_hooks=[paths.append])
     job.progress = "Downloading"
     with yt_dlp.YoutubeDL(options) as client:
@@ -238,7 +200,7 @@ def download_track(job, settings, folder, stop):
     if len(paths) != 1 or not Path(paths[0]).is_file():
         raise RuntimeError("Download did not produce a single audio file.")
     path = Path(paths[0])
-    if settings.codec != "aac" and not stop.is_set():
+    if settings.prefs.lyrics and settings.codec != "aac" and not stop.is_set():
         job.progress = "Adding lyrics"
         artist = info.get("artist") or job.song.artist or job.chosen.channel.removesuffix(" - Topic")
         lyrics = downloader.fetch_lyrics(info.get("track") or info.get("title"), artist,
@@ -330,7 +292,7 @@ def process(job, settings, stop: Event, action="search", manual="", *,
         job.original_stat = job.path.stat()
         job.song = read_song(job.path)
     if action != "accept":
-        find_matches(job, stop, manual, threshold)
+        find_matches(job, stop, manual, threshold, settings.prefs.retries)
         if not job.matches:
             return "No match"
         best = job.matches[0]
@@ -343,10 +305,17 @@ def process(job, settings, stop: Event, action="search", manual="", *,
         return "Cancelled"
     if on_download:
         on_download()
-    with TemporaryDirectory(prefix=".music-kit-", dir=job.path.parent) as folder:
-        staged, duration = download_track(job, settings, Path(folder), stop)
-        job.progress = "Verifying"
-        verify_audio(staged, duration)
+
+    with TemporaryDirectory(prefix=".music-kit-", dir=job.path.parent) as workspace:
+        def fetch():
+            folder = Path(mkdtemp(dir=workspace))
+            staged, duration = download_track(job, settings, folder, stop)
+            job.progress = "Verifying"
+            verify_audio(staged, duration)
+            return staged
+
+        staged = with_retries(fetch, settings.prefs.retries, stop,
+                              lambda message: setattr(job, "progress", message))
         if stop.is_set():
             return "Cancelled"
         saved = install_track(job, staged, settings.mode, stop)

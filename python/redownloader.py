@@ -1,22 +1,17 @@
 import asyncio
-import re
 import shutil
-import webbrowser
 from pathlib import Path
 from threading import Event
 
 import questionary
-from prompt_toolkit.filters import Condition
-from prompt_toolkit.layout import ConditionalContainer
-from prompt_toolkit.widgets import TextArea
 
 import converter
 import downloader
-from download_queue import DownloadQueue, FINISHED, clean, fit
+from download_queue import DownloadQueue, FINISHED, clean, clock, fit
 from menus import confirm, select
 from progress import Progress
 from redownload_core import Job, Settings, process
-from song_match import BATCH_THRESHOLD, SINGLE_THRESHOLD
+from settings import preferences
 
 
 ACTIONS = {
@@ -28,13 +23,6 @@ ACTIONS = {
 }
 
 
-def clock(seconds):
-    if not seconds:
-        return "–:––"
-    minutes, seconds = divmod(round(seconds), 60)
-    return f"{minutes}:{seconds:02}"
-
-
 class QueueView(DownloadQueue):
     def __init__(self, paths, settings, *, initial=None):
         self.settings = settings
@@ -43,13 +31,10 @@ class QueueView(DownloadQueue):
         super().__init__(f"Redownloader  /  {mode}", jobs, process)
 
     async def process(self, job, action, text):
-        threshold = SINGLE_THRESHOLD if len(self.jobs) == 1 else BATCH_THRESHOLD
+        prefs = self.settings.prefs
+        threshold = prefs.single_threshold if len(self.jobs) == 1 else prefs.batch_threshold
         return await asyncio.to_thread(self.download, job, self.settings, self.stop, action, text,
                                        threshold=threshold)
-
-    def extra_controls(self):
-        self.input = TextArea(height=1, multiline=False, prompt=" Search or YouTube URL: ")
-        return [ConditionalContainer(self.input, filter=Condition(lambda: self.editing))]
 
     def actions(self, job):
         if self.details:
@@ -71,21 +56,6 @@ class QueueView(DownloadQueue):
                     ("", "\n Original: " + fit(original, self.width - 11))]
         return super().header()
 
-    def rows(self):
-        result = []
-        if self.details:
-            for i, match in enumerate(self.job.matches):
-                selected = i == self.alternative
-                style = "class:selected" if selected else ""
-                label = f"{match.score:3}%  {clock(match.duration)}  {match.title}  /  {match.channel}"
-                result.append((style, (" › " if selected else "   ") + fit(label, self.width - 3),
-                               self.mouse(i)))
-                if i + 1 < len(self.job.matches):
-                    result.append(("", "\n"))
-            return result or [("class:review", " No candidates. Search by name or paste a video link.")]
-
-        return super().rows()
-
     def track_info(self):
         job = self.job
         if self.editing:
@@ -98,22 +68,22 @@ class QueueView(DownloadQueue):
             description = f"{match.title}  /  {match.channel}  {clock(match.duration)}"
             if job.song and job.song.duration and match.duration:
                 description += f"  ({match.duration - job.song.duration:+.0f}s)"
-        result = [("", " " + fit(description, self.width) + "\n")]
+        if self.details:
+            return self.detail_footer(description)
         actions = self.actions(job)
         short_help = f" ←→ {actions[self.option]} · Enter" if actions else " ↑↓ Song · Esc Back"
-        if self.details:
-            result.extend(self.buttons(self.alternative, job, True))
-            help_text = " ↑↓ Candidate · ←→ Action · Enter · Esc Back"
-            result.append(("class:dim", "\n" + (short_help if self.width < 48 else help_text)))
-        else:
-            note = job.message or (match.url if match else str(job.path))
-            help_text = " ↑↓ Song · ←→ Action · Enter · C Check · Esc Back"
-            result.extend([
-                ("class:error" if job.status == "Failed" else "class:dim",
-                 " " + fit(note, self.width) + "\n"),
-                ("class:dim", short_help if self.width < 50 else help_text),
-            ])
-        return result
+        note = job.message or (match.url if match else str(job.path))
+        help_text = " ↑↓ Song · ←→ Action · Enter · C Check · Esc Back"
+        return [
+            ("", " " + fit(description, self.width) + "\n"),
+            ("class:error" if job.status == "Failed" else "class:dim",
+             " " + fit(note, self.width) + "\n"),
+            ("class:dim", short_help if self.width < 50 else help_text),
+        ]
+
+    def submit_search(self, text):
+        self.job.chosen = None
+        self.enqueue("manual", text)
 
     def perform(self, action):
         job = self.job
@@ -121,15 +91,6 @@ class QueueView(DownloadQueue):
             self.details = True
             self.option = 0
             self.alternative = job.matches.index(job.chosen) if job.chosen in job.matches else 0
-        elif action == "Back":
-            self.details = False
-            self.option = 0
-        elif action == "Search":
-            self.editing = True
-            self.input.text = ""
-            self.app.layout.focus(self.input)
-        elif action == "Open":
-            webbrowser.open(job.matches[self.alternative].url)
         elif action == "Retry":
             if job.chosen:
                 self.enqueue("accept")
@@ -147,28 +108,6 @@ class QueueView(DownloadQueue):
         else:
             super().perform(action)
 
-    def bindings(self):
-        keys = super().bindings()
-        editing = Condition(lambda: self.editing)
-
-        @keys.add("c", filter=self.normal)
-        def check(event):
-            if "Check" in self.actions(self.job):
-                self.perform("Check")
-
-        @keys.add("escape", filter=editing, eager=True)
-        @keys.add("c-c", filter=editing)
-        @keys.add("enter", filter=editing, eager=True)
-        def submit(event):
-            text = self.input.text.strip()
-            self.editing = False
-            self.app.layout.focus(self.list_control)
-            if text and event.key_sequence[0].key == "c-m":
-                self.job.chosen = None
-                self.enqueue("manual", text)
-
-        return keys
-
 
 def run_redownload(paths, settings):
     if len(paths) != 1:
@@ -177,9 +116,9 @@ def run_redownload(paths, settings):
 
     job = Job(Path(paths[0]))
     try:
-        with Progress("Searching...") as line:
-            job.status = process(job, settings, Event(), threshold=SINGLE_THRESHOLD,
-                                 on_download=lambda: line.update("Downloading..."))
+        with Progress("Searching...", color="green", timed=True) as line:
+            job.status = process(job, settings, Event(), threshold=settings.prefs.single_threshold,
+                                 on_download=lambda: line.update("Downloading...", color="blue", job=job))
             if job.status in FINISHED:
                 line.done()
     except KeyboardInterrupt:
@@ -194,13 +133,6 @@ def run_redownload(paths, settings):
         print(clean(job.message))
     else:
         QueueView(paths, settings, initial=job).run()
-
-
-def valid_bitrate(text):
-    value = text.strip()
-    if not value or (re.fullmatch(r"[0-9]{2,3}", value) and 32 <= int(value) <= 320):
-        return True
-    return "Enter 32–320 kbps, or press Enter for 320."
 
 
 def redownloaderMenu():
@@ -221,40 +153,30 @@ def redownloaderMenu():
     ).ask()
     if not mode:
         return
-    codec, quality = "mp3", 320
+    prefs = preferences()
+    codec = prefs.codec("Youtube")
     if mode != "dry":
         if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
             print("FFmpeg and FFprobe are required for verified downloads. Dry run is available.")
             return
         codec = select(
-            "Output format:",
+            f"Output format (lossy formats use {prefs.quality} kbps):",
             choices=[
                 questionary.Choice(f"{name} — {description}" if name != description.lower() else name, name)
                 for name, (description, _) in downloader.YT_FORMATS.items()
                 if name != "aac"
             ],
+            default=codec,
             use_search_filter=True,
             use_jk_keys=False,
             pointer="➜ ",
         ).ask()
         if not codec:
             return
-        quality = 0
-        if downloader.YT_FORMATS[codec][1]:
-            rate = questionary.autocomplete(
-                "Bitrate in kbps (32–320, Tab for presets, Enter for 320):",
-                choices=[rate for rate in downloader.QUALITIES if rate != "0"],
-                mouse_support=True,
-                match_middle=False,
-                validate=valid_bitrate,
-                validate_while_typing=False,
-            ).ask()
-            if rate is None:
-                return
-            quality = int(rate.strip() or "320")
     if mode == "replace" and not confirm(
         "Replace verified tracks and back up the originals? File extensions may change.",
         default=False,
     ).ask():
         return
-    run_redownload(paths, Settings(mode, codec, quality))
+    quality = prefs.quality if downloader.YT_FORMATS[codec][1] else 0
+    run_redownload(paths, Settings(mode, codec, quality, prefs))

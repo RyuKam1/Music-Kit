@@ -178,8 +178,7 @@ def convert(target_format: str) -> list[str]:
         cmd.append(str(dst))
 
         try:
-            with Progress(f"[{idx}/{total}] Converting {src.name}...") as sp:
-
+            with Progress(f"[{idx}/{total}] Converting {src.name}...", color="magenta") as sp:
                 subprocess.run(cmd, capture_output=True, text=True, check=True)
 
                 if not verify_output(dst):
