@@ -1,39 +1,29 @@
 import asyncio
 import json
-import os
 import re
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, wait
+from copy import copy
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, local
+from time import monotonic
 
-from dotenv import load_dotenv
 from prompt_toolkit import prompt
-from prompt_toolkit.application import get_app
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.validation import ValidationError, Validator
 
-from download_queue import DownloadQueue, Track, clean, finish_lyrics, save_track
+import spotify_config
+from download_files import set_filename, staged_download
+from download_queue import (DownloadQueue, Duplicate, NeedsReview, Track, clean, finish_lyrics,
+                            save_track, with_retries)
 from menus import confirm, select
 from progress import Progress
-from song_match import SINGLE_THRESHOLD, search_score
-
-PYTHON_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = PYTHON_DIR.parent
-output_folder = PROJECT_ROOT / "OutputAudio"
-env_file = PROJECT_ROOT / ".env.local"
-load_dotenv(dotenv_path=env_file if env_file.is_file() else PYTHON_DIR / ".env.local")
+from settings import BITRATES, DEFAULT_FOLDER, preferences, worker_limit
+from song_match import VERSIONS, Match, QuietLogger, normalize, search_score
 
 _spotdl = None
-
-QUALITIES = {
-    "320": "max (recommended)",
-    "256": "great",
-    "192": "good",
-    "128": "small files",
-    "0": "use with flac / alac / wav",
-}
 
 YT_FORMATS = {
     "mp3": ("MP3", True),
@@ -56,14 +46,40 @@ SPOTIFY_FORMATS = {
 }
 
 SOURCES = {"Youtube": YT_FORMATS, "Spotify": SPOTIFY_FORMATS}
+ALL_FORMATS = YT_FORMATS.keys() | SPOTIFY_FORMATS.keys()
 VBR_OK = {"mp3", "m4a", "aac", "vorbis"}
 HELP = ("-h", "-help", "help")
 
-HINTS = [
-    "Step 1/3: quality, e.g. 320. Tab for options, -h for help",
-    "Step 2/3: format, e.g. mp3. Tab for options",
-    "Step 3/3: paste a link or type a song name, then Enter",
-]
+
+def parse_query(text, source, prefs):
+    formats = SOURCES[source]
+    parts = text.strip().split(maxsplit=2)
+    codec = prefs.codec(source)
+    quality = prefs.quality
+    query = text.strip()
+    aliases = {"ogg": "vorbis"} if source == "Youtube" else {"vorbis": "ogg"}
+    first = aliases.get(parts[0].lower(), parts[0].lower()) if parts else ""
+    second = aliases.get(parts[1].lower(), parts[1].lower()) if len(parts) > 1 else ""
+    if first in formats:
+        codec = first
+        query = query[len(parts[0]):].strip()
+    elif len(parts) >= 2 and parts[0].isdecimal() and second in formats:
+        if len(parts[0]) > 3:
+            raise ValueError("Enter 32–320 kbps.")
+        quality = int(parts[0])
+        codec = second
+        query = parts[2] if len(parts) == 3 else ""
+    if not query:
+        raise ValueError("Enter a link or song name. Type -h for help.")
+    if codec not in formats:
+        raise ValueError(f"Unsupported format on {source}. Try: " + ", ".join(formats))
+    if not formats[codec][1]:
+        quality = 0
+    elif not 32 <= quality <= 320:
+        vbr = source == "Youtube" and codec in VBR_OK
+        if not vbr or not 0 <= quality <= 10:
+            raise ValueError("Enter 32–320 kbps" + (" or 0–10 VBR." if vbr else "."))
+    return quality, codec, query
 
 
 class QueryCompleter(Completer):
@@ -72,65 +88,38 @@ class QueryCompleter(Completer):
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
-        pos = text.count(" ")
-        current = text.rpartition(" ")[2].lower()
-
-        if pos == 0:
-            options = QUALITIES
-        elif pos == 1:
-            options = {k: v[0] for k, v in self.formats.items()}
-        else:
+        prefix, _, current = text.rpartition(" ")
+        if prefix and not prefix.strip().isdecimal():
             return
-
+        current = current.lower()
+        options = {k: v[0] for k, v in self.formats.items()}
+        if not prefix and current.isdecimal():
+            options = {str(n): f"{n} kbps" for n in BITRATES}
         for opt, desc in options.items():
             if opt.startswith(current):
                 yield Completion(opt, start_position=-len(current), display_meta=desc)
 
 
 class QueryValidator(Validator):
-    def __init__(self, source):
+    def __init__(self, source, prefs):
         self.source = source
-        self.formats = SOURCES[source]
+        self.prefs = prefs
 
     def validate(self, document):
         text = document.text.strip()
         if text.lower() in HELP:
             return
 
-        parts = text.split(maxsplit=2)
-        if len(parts) < 3:
-            raise ValidationError(message="Need 3 things: quality format link  (or -h for help)",
-                                  cursor_position=len(document.text))
-        q, f, _ = parts
-        f = f.lower()
-
-        if f not in self.formats:
-            raise ValidationError(message=f"'{f}' isn't supported on {self.source}. Try: " + ", ".join(self.formats),
-                                  cursor_position=len(q) + 1)
-        if not q.isdigit():
-            raise ValidationError(message=f"'{q}' isn't a number. Try 320",
-                                  cursor_position=0)
-
-        if not self.formats[f][1]:
-            return
-
-        q = int(q)
-        supports_vbr = self.source == "Youtube" and f in VBR_OK
-        if not (32 <= q <= 320 or (supports_vbr and q <= 10)):
-            hint = "32-320 kbps"
-            if supports_vbr:
-                hint += ", or 0-10 VBR (0 = best)"
-            raise ValidationError(message=f"Quality for {f}: {hint}",
-                                  cursor_position=0)
+        try:
+            parse_query(text, self.source, self.prefs)
+        except ValueError as error:
+            raise ValidationError(message=str(error), cursor_position=len(document.text)) from error
 
 
-def toolbar():
-    text = get_app().current_buffer.text
-    return HINTS[min(text.count(" "), 2)]
-
-
-def ask_query(source):
+def ask_query(source, prefs):
     keys = KeyBindings()
+    codec = prefs.codec(source)
+    quality = f"{prefs.quality} kbps" if SOURCES[source][codec][1] else "lossless"
 
     @keys.add("escape", eager=True)
     def cancel(event):
@@ -144,9 +133,9 @@ def ask_query(source):
                 completer=QueryCompleter(SOURCES[source]),
                 complete_while_typing=True,
                 mouse_support=True,
-                validator=QueryValidator(source),
+                validator=QueryValidator(source, prefs),
                 validate_while_typing=False,
-                bottom_toolbar=toolbar,
+                bottom_toolbar=f"Default: {codec.upper()} · {quality}   Tab: formats   -h: help   Esc: back",
             )
         except (KeyboardInterrupt, EOFError):
             return None
@@ -155,8 +144,7 @@ def ask_query(source):
             printHelp(source)
             continue
 
-        q, f, link = line.strip().split(maxsplit=2)
-        return int(q), f.lower(), link
+        return parse_query(line, source, prefs)
 
 
 def load_spotdl():
@@ -165,11 +153,15 @@ def load_spotdl():
         from spotdl import Spotdl
         from spotdl.utils.config import DEFAULT_CONFIG
 
+        client_id, client_secret = spotify_config.credentials()
+        custom = bool(client_id and client_secret)
         _spotdl = Spotdl(
-            client_id=os.getenv("SPOTIFY_CLIENT_ID") or DEFAULT_CONFIG["client_id"],
-            client_secret=os.getenv("SPOTIFY_CLIENT_SECRET") or DEFAULT_CONFIG["client_secret"],
+            client_id=client_id if custom else DEFAULT_CONFIG["client_id"],
+            client_secret=client_secret if custom else DEFAULT_CONFIG["client_secret"],
+            use_official_api=custom,
+            no_cache=custom,
             downloader_settings={
-                "output": str(output_folder / "{artist} - {title}"),
+                "output": str(DEFAULT_FOLDER / "{artist} - {title}"),
                 "lyrics_providers": (["genius"] if DEFAULT_CONFIG.get("genius_token") else [])
                                     + ["musixmatch"],
                 "generate_lrc": False,
@@ -237,7 +229,9 @@ def printHelp(source):
     print(f"""
 
 SYNTAX:
-    <quality> <format> <URL or song name>
+    <URL or song name>                 use saved format and quality
+    <format> <URL or song name>        change format for this download
+    <quality> <format> <URL or name>   override both for this download
 
 
 SUPPORTED DOWNLOAD FORMATS ({source}):
@@ -254,7 +248,7 @@ QUALITY:
   128       128 kbps
 
   For FLAC, ALAC and WAV, quality is ignored.
-  Use 0 as the quality placeholder.
+  Change the default bitrate in Settings → Download quality.
 """)
     if source == "Youtube":
         print("""  MP3, M4A, AAC and Vorbis also support quality values from 0 to 10.
@@ -271,11 +265,11 @@ QUALITY:
 """)
 
 
-def youtube_audio_options(quality, fileForm, template):
-    artwork = fileForm not in ("aac", "wav")
+def youtube_audio_options(quality, fileForm, template, *, artwork=True):
+    artwork = artwork and fileForm not in ("aac", "wav")
     processors = [
         {"key": "FFmpegExtractAudio", "preferredcodec": fileForm,
-         "preferredquality": str(quality)},
+         "preferredquality": str(quality) if YT_FORMATS[fileForm][1] else None},
         {"key": "FFmpegMetadata"},
     ]
     if artwork:
@@ -291,17 +285,9 @@ def youtube_audio_options(quality, fileForm, template):
     }
 
 
-class QuietLogger:
-    # yt-dlp raises download errors; don't also print them over the queue.
-    def debug(self, message):
-        pass
-
-    warning = error = debug
-
-
 def youtube_tracks(link):
     searching = not link.startswith(("http://", "https://"))
-    single = [Track(link, link)]
+    single = [Track(link, link, preview_url=link)]
     if not searching and "list=" not in link and "/playlist" not in link:
         return single
 
@@ -316,12 +302,13 @@ def youtube_tracks(link):
         title = entry.get("title") or ""
         artist = entry.get("channel") or entry.get("uploader") or ""
         url = f"https://www.youtube.com/watch?v={entry['id']}"
-        return [Track(title or url, url, score=search_score(link, title, artist),
+        return [Track(title or url, url, score=search_score(link, title, artist), query=link,
                       preview_url=url, message=f"Search: {link} · Channel: {artist}")]
     if info.get("_type") != "playlist":
         return single
 
     tracks = []
+    collection = info.get("title") or info.get("id") or "Playlist"
     for index, entry in enumerate(entries, 1):
         entry = entry or {}
         name = entry.get("title") or f"Track {index}"
@@ -329,9 +316,11 @@ def youtube_tracks(link):
         if not video_id or entry.get("availability") == "private" or name in (
             "[Private video]", "[Deleted video]"
         ):
-            tracks.append(Track(name, None, status="Skipped", message="Unavailable video", playlist=True))
+            tracks.append(Track(name, None, status="No match", message="Unavailable video",
+                                playlist=True, collection=collection))
         else:
-            tracks.append(Track(name, f"https://www.youtube.com/watch?v={video_id}", playlist=True))
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            tracks.append(Track(name, url, playlist=True, preview_url=url, collection=collection))
     return tracks
 
 
@@ -341,14 +330,19 @@ def youtube_progress(data, stop):
     total = data.get("total_bytes") or data.get("total_bytes_estimate")
     if data["status"] == "finished":
         return "Converting"
-    if total:
-        percent = min(100, int(100 * (data.get("downloaded_bytes") or 0) / total))
+    if total and total > 0 and data.get("downloaded_bytes") is not None:
+        percent = max(0, min(100, int(100 * data["downloaded_bytes"] / total)))
         return f"Downloading {percent}%"
     return "Downloading"
 
 
-def youtube_download(job, stop, quality, codec):
+def youtube_download(job, stop, quality, codec, folder, prefs):
     import yt_dlp
+
+    def filename(info, *, incomplete=False):
+        if not incomplete:
+            artist = info.get("artist") or (info.get("uploader") or info.get("channel") or "").removesuffix(" - Topic")
+            set_filename(job, prefs, folder, codec, artist, info.get("track") or info.get("title"))
 
     def progress(data):
         job.name = data.get("info_dict", {}).get("title") or job.name
@@ -361,19 +355,22 @@ def youtube_download(job, stop, quality, codec):
 
     job.progress = "Getting audio"
     paths = []
-    options = youtube_audio_options(quality, codec, output_folder / "%(title)s - %(uploader)s.%(ext)s")
+    template = Path(str(folder).replace("%", "%%")) / "track.%(ext)s"
+    options = youtube_audio_options(quality, codec, template, artwork=prefs.artwork)
     options.update(
         logger=QuietLogger(), noplaylist=True, playlistend=1,
+        match_filter=filename,
         progress_hooks=[progress],
         postprocessor_hooks=[postprocess], post_hooks=[paths.append],
     )
     with yt_dlp.YoutubeDL(options) as client:
-        info = client.extract_info(job.target, download=True)
+        info = client.extract_info(job.chosen.url if job.chosen else job.target, download=True)
     if not info or len(paths) != 1:
         raise RuntimeError("No audio found for this song.")
+    filename(info)
     job.name = info.get("title") or job.name
     artist = info.get("artist") or (info.get("uploader") or "").removesuffix(" - Topic")
-    if codec != "aac":
+    if prefs.lyrics and codec != "aac":
         job.lyrics_query = (info.get("track") or job.name, artist, info.get("duration"))
     return Path(paths[0])
 
@@ -384,33 +381,48 @@ def add_youtube_lyrics(job):
         job.message = f"{job.path} · No lyrics found"
 
 
-def run_download(title, query, lookup, download, finish=None, *, allow_single=False):
+def playlist_workers(tracks):
+    queued = sum(track.status == "Queued" for track in tracks)
+    return max(1, min(queued, worker_limit()))
+
+
+def run_download(title, query, lookup, download, finish, prefs, *, allow_single=False):
+    download = staged_download(download, prefs)
+    stop = Event()
     while True:
         tracks = []
         try:
-            with Progress("Searching...") as line:
-                tracks = lookup()
+            with Progress("Searching...", color="green", timed=True) as line:
+                tracks = with_retries(lookup, prefs.retries, stop, line.update)
                 if not tracks:
                     raise ValueError("No songs found.")
                 job = tracks[0]
                 if len(tracks) == 1 and not job.playlist:
-                    if job.score < SINGLE_THRESHOLD:
+                    if job.score < prefs.single_threshold:
                         job.status = "Review"
                     else:
-                        line.update("Downloading...")
-                        save_track(job, download, Event())
+                        line.update("Downloading...", color="blue", job=job)
+                        save_track(job, download, stop)
                         if finish and job.lyrics_query:
+                            line.timer.stop()
+                            job.progress = "Adding lyrics"
                             finish_lyrics(job, finish)
                         job.status = "Saved"
                         line.done()
+        except Duplicate as error:
+            print(f"Skipped · {clean(error)}")
+            return
+        except NeedsReview as error:
+            job.status = "Review" if job.matches else "No match"
+            job.message = str(error)
         except KeyboardInterrupt:
             print("Cancelled")
             return
         except Exception as error:
             message = str(error) or type(error).__name__
             if not tracks:
-                failed = Track(query, None, status="Failed", message=message)
-                if DownloadQueue(title, [failed], None).run() == "retry":
+                failed = Track(query, None, status="Failed", message=message, query=query)
+                if DownloadQueue(title, [failed], download, finish=finish).run() == "retry":
                     continue
                 return
             job.status, job.message = "Failed", message
@@ -418,6 +430,7 @@ def run_download(title, query, lookup, download, finish=None, *, allow_single=Fa
         if job.status == "Saved":
             print(clean(job.message))
             return
+        workers = 1
         if len(tracks) > 1 or job.playlist:
             choice = confirm(f"Download the entire collection ({len(tracks)} tracks)?").ask()
             if choice is False and allow_single:
@@ -425,63 +438,228 @@ def run_download(title, query, lookup, download, finish=None, *, allow_single=Fa
                 continue
             if not choice:
                 return
-        DownloadQueue(title, tracks, download, finish=finish).run()
+            workers = playlist_workers(tracks)
+        DownloadQueue(title, tracks, download, finish=finish, workers=workers).run()
         return
 
 
-def ytDownload(quality, fileForm, link):
+def ytDownload(quality, fileForm, link, prefs):
     run_download(f"YouTube  /  {fileForm.upper()}", link, lambda: youtube_tracks(link),
-                 lambda job, stop: youtube_download(job, stop, quality, fileForm),
-                 add_youtube_lyrics, allow_single="/playlist" not in link)
+                 lambda job, stop, folder: youtube_download(job, stop, quality, fileForm, folder, prefs),
+                 add_youtube_lyrics, prefs, allow_single="/playlist" not in link)
 
 
-def spotify_download(job, stop, engine):
-    from spotdl.download.progress_handler import ProgressHandler
+def spotify_download(job, stop, song, folder, prefs):
+    from spotdl.download.progress_handler import ProgressHandler, SongTracker
+
+    # SpotDL normally maps the entire transfer to 40–70% of its overall workflow.
+    class TrackProgress(SongTracker):
+        def yt_dlp_progress_hook(self, data):
+            job.progress = youtube_progress(data, stop)
+
+        def ffmpeg_progress_hook(self, progress):
+            job.progress = f"Converting {max(0, min(100, int(progress)))}%"
+
+    class Handler(ProgressHandler):
+        def get_new_tracker(self, song):
+            return TrackProgress(self, song)
 
     def update(tracker, message):
-        if stop.is_set() and message in ("Searching for song", "Getting audio meta", "Downloading"):
+        if stop.is_set() and message in ("Searching for song", "Getting audio meta"):
             raise InterruptedError("Cancelled")
         job.name = tracker.song.display_name
-        job.progress = f"{message} {int(tracker.progress)}%"
+        job.progress = message
 
-    job.progress = "Getting lyrics"
-    previous = engine.progress_handler
-    handler = ProgressHandler(simple_tui=True, update_callback=update, web_ui=True)
+    if song.isrc is None:
+        song.isrc = ""  # SpotDL passes this directly to Mutagen, which rejects None.
+    engine = copy(load_spotdl().downloader)
+    engine.errors = []
+    engine.settings = engine.settings.copy()
+    engine.settings["output"] = str(folder / "{title}")
+    engine.settings["skip_album_art"] = not prefs.artwork
+    if not prefs.artwork:
+        song.cover_url = None
+    engine.known_songs = {}
+    if job.playlist or not prefs.lyrics:
+        engine.lyrics_providers = []
+        job.progress = "Getting audio"
+    else:
+        job.progress = "Getting lyrics"
+    handler = Handler(simple_tui=True, update_callback=update, web_ui=True)
+    handler.progress_tracker.songs = {}
     handler.set_song_count(1)
     engine.progress_handler = handler
-    error_count = len(engine.errors)
     try:
-        song, path = asyncio.run(engine.async_search_and_download(job.target))
+        song, path = asyncio.run(engine.async_search_and_download(song))
         if not path:
-            detail = engine.errors[-1] if len(engine.errors) > error_count else "No audio found."
-            raise RuntimeError(detail)
+            raise RuntimeError(engine.errors[-1] if engine.errors else "No audio found.")
         job.name = song.display_name
+        if job.playlist and prefs.lyrics:
+            job.lyrics_query = (song,)
         return Path(path)
     finally:
-        handler.progress_tracker.remove(job.target)
-        engine.progress_handler = previous
+        handler.progress_tracker.remove(song)
 
 
-def spotiDownload(quality, fileForm, link):
+def add_spotify_lyrics(job):
+    if len(job.lyrics_query) != 1:
+        return add_youtube_lyrics(job)
+    lyrics = load_spotdl().downloader.search_lyrics(*job.lyrics_query)
+    if not lyrics or not embed_lyrics(job.path, lyrics):
+        job.message = f"{job.path} · No lyrics found"
+
+
+def wait_for_lookup(future, job, stop, stage, timeout):
+    job.progress = stage
+    start = monotonic()
+    while not stop.is_set():
+        if wait([future], timeout=.25).done:
+            return future.result()
+        elapsed = int(monotonic() - start)
+        if elapsed >= timeout:
+            future.cancel()
+            raise TimeoutError(f"{stage} timed out after {timeout}s. Retry this song.")
+    future.cancel()
+    raise InterruptedError("Cancelled")
+
+
+def ranked_provider():
+    from spotdl.providers.audio.ytmusic import YouTubeMusic
+
+    class RankedYouTubeMusic(YouTubeMusic):
+        def get_best_result(self, results):
+            # Keep the scores SpotDL normally discards when returning just a URL.
+            self.scores.update(results)
+            return super().get_best_result(results)
+
+    return RankedYouTubeMusic()
+
+
+class SpotifyDownloads:
+    def __init__(self, prefs, codec):
+        self.prefs = prefs
+        self.codec = codec
+        self.lookup_limit = max(2, worker_limit())
+        self.pool = ThreadPoolExecutor(max_workers=self.lookup_limit)
+        self.lock = Lock()
+        self.pending = {}
+        self.video_locks = {}
+        self.searchers = local()
+
+    def lookup(self, link):
+        from spotdl.utils.search import get_simple_songs
+
+        songs = get_simple_songs([link])
+        tracks = [Track(song.display_name, song, playlist=True, preview_url=song.url,
+                        collection=song.list_name or song.album_name or "Playlist") for song in songs]
+        self.upcoming = iter(tracks)
+        return tracks
+
+    def metadata(self, job, stop):
+        from spotdl.utils.search import reinit_song
+
+        # Count in-flight lookups too, so prefetch cannot queue ahead of audio searches.
+        with self.lock:
+            for key, (track, future) in list(self.pending.items()):
+                if track.status == "Skipped":
+                    future.cancel()
+                    del self.pending[key]
+            while len(self.pending) < self.lookup_limit:
+                track = next(self.upcoming, None)
+                if track is None:
+                    break
+                if track.status != "Skipped":
+                    self.pending[id(track)] = (track, self.pool.submit(reinit_song, track.target))
+            if id(job) in self.pending:
+                future = self.pending[id(job)][1]
+            else:
+                future = self.pool.submit(reinit_song, job.target)
+        try:
+            return wait_for_lookup(future, job, stop, "Getting Spotify metadata", 60)
+        finally:
+            with self.lock:
+                self.pending.pop(id(job), None)
+
+    def search(self, song):
+        if not hasattr(self.searchers, "provider"):
+            self.searchers.provider = ranked_provider()
+        provider = self.searchers.provider
+        provider.scores = {}
+        url = provider.search(song)
+        ranked = sorted(provider.scores.items(), key=lambda item: (item[0].url == url, item[1]), reverse=True)
+        matches = []
+        seen = set()
+        versions = set(VERSIONS.findall(normalize(song.name)))
+        for result, score in ranked:
+            if result.result_id not in seen:
+                seen.add(result.result_id)
+                if set(VERSIONS.findall(normalize(result.name))) != versions:
+                    score = max(0, score - 30)
+                matches.append(Match(result.result_id, result.name, result.author, result.duration, round(score)))
+            if len(matches) == 5:
+                break
+        return url, matches
+
+    def download(self, job, stop, folder):
+        if job.metadata is None:
+            job.metadata = self.metadata(job, stop) if job.playlist else job.target
+        song = copy(job.metadata)
+        set_filename(job, self.prefs, folder, self.codec, song.artist, song.name)
+        if job.chosen:
+            song.download_url = job.chosen.url
+        elif not song.download_url:
+            search = self.pool.submit(self.search, song)
+            song.download_url, job.matches = wait_for_lookup(search, job, stop, "Searching YouTube Music", 30)
+            if not song.download_url:
+                raise NeedsReview("No audio match. Check other versions or search manually.")
+            threshold = self.prefs.batch_threshold if job.playlist else self.prefs.single_threshold
+            if job.matches and job.matches[0].score < threshold:
+                job.chosen = job.matches[0]
+                job.score = job.chosen.score
+                raise NeedsReview(f"Possible match: {job.chosen.title} / {job.chosen.channel}")
+        # SpotDL uses the YouTube video ID for its shared temporary audio file.
+        url = urllib.parse.urlsplit(song.download_url)
+        video_id = urllib.parse.parse_qs(url.query).get("v", [url.path.rsplit("/", 1)[-1]])[0]
+        with self.lock:
+            video_lock = self.video_locks.setdefault(video_id, Lock())
+        if video_lock.locked():
+            job.progress = "Waiting for same audio"
+        with video_lock:
+            if stop.is_set():
+                raise InterruptedError("Cancelled")
+            return spotify_download(job, stop, song, folder, self.prefs)
+
+
+def spotiDownload(quality, fileForm, link, prefs):
     codec = fileForm.lower()
+    collection = bool(re.search(r"(?:/|:)(?:playlist|album|artist)(?:/|:)", link))
+    downloads = SpotifyDownloads(prefs, codec)
 
     def lookup():
         spotdl = load_spotdl()
         engine = spotdl.downloader
         engine.settings["format"] = codec
         engine.settings["bitrate"] = f"{quality}k" if SPOTIFY_FORMATS[codec][1] else None
+        if collection:
+            return downloads.lookup(link)
         songs = spotdl.search([link])
-        collection = bool(re.search(r"(?:/|:)(?:playlist|album|artist)(?:/|:)", link))
-        tracks = [Track(song.display_name, song, playlist=collection) for song in songs]
-        if len(tracks) == 1 and not collection and not link.startswith(("https://", "http://", "spotify:")):
+        tracks = [Track(song.display_name, song, preview_url=song.url) for song in songs]
+        if len(tracks) == 1 and not link.startswith(("https://", "http://", "spotify:")):
             song = songs[0]
             tracks[0].score = search_score(link, song.name, song.artist)
             tracks[0].message = f"Search: {link}"
-            tracks[0].preview_url = song.url
+            tracks[0].query = link
         return tracks
 
-    run_download(f"Spotify  /  {fileForm.upper()}", link, lookup,
-                 lambda job, stop: spotify_download(job, stop, load_spotdl().downloader))
+    def download(job, stop, folder):
+        if job.chosen and job.metadata is None:
+            return youtube_download(job, stop, quality, "vorbis" if codec == "ogg" else codec, folder, prefs)
+        return downloads.download(job, stop, folder)
+
+    try:
+        run_download(f"Spotify  /  {fileForm.upper()}", link, lookup, download, add_spotify_lyrics, prefs)
+    finally:
+        downloads.pool.shutdown(wait=False, cancel_futures=True)
 
 
 def downloaderMenu():
@@ -499,8 +677,8 @@ def downloaderMenu():
         print(f"{selected} is not available at the moment :(")
         return
 
-    print("Quality, Format, Link/Name (Don't mess up the spelling)")
-    print("Type -help for options. Press Esc or Ctrl+C to go back.")
-    params = ask_query(selected)
+    prefs = preferences()
+    print("Paste a link or type a song name. Add a format first to override the default, e.g. flac <link>.")
+    params = ask_query(selected, prefs)
     if params:
-        handlers[selected](*params)
+        handlers[selected](*params, prefs)

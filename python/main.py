@@ -1,5 +1,3 @@
-import sys
-
 import bootstrap
 
 
@@ -22,21 +20,26 @@ def main_menu(options):
 
 
 def main():
-    if sys.stdout.isatty():
-        print("\n Loading...", end="\r", flush=True)
-    bootstrap.run()
+    bootstrap.installLibs()
+    from progress import Progress
 
-    import pyfiglet
+    with Progress("Loading...", color="cyan", transient=True) as loading:
+        bootstrap.setupTools(loading)
 
-    import converter
-    import downloader
-    import redownloader
+        import pyfiglet
+        import converter
+        import downloader
+        import redownloader
+        import settings
 
-    print(pyfiglet.figlet_format("Music Kit", font="ansi_shadow"))
+        banner = pyfiglet.figlet_format("Music Kit", font="ansi_shadow")
+
+    print(banner)
     options = {
         "Music Downloader": downloader.downloaderMenu,
         "Format Converter": converter.converterMenu,
         "Redownloader": redownloader.redownloaderMenu,
+        "Settings": settings.settings_menu,
     }
     while (selected := main_menu(options)) in options:
         options[selected]()
