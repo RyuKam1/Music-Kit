@@ -1,4 +1,4 @@
-"""Music Kit: Windows terminal toolkit to download, keep, convert, and redownload music."""
+"""Music Kit: Windows terminal toolkit to download, keep, convert, tag, and redownload music."""
 
 import bootstrap
 
@@ -30,6 +30,7 @@ def main():
         import pyfiglet
         import converter
         import downloader
+        import metadata
         import redownloader
         import settings
 
@@ -39,6 +40,7 @@ def main():
     options = {
         "Downloader": downloader.downloaderMenu,
         "Format Converter": converter.converterMenu,
+        "Metadata Editor": metadata.metadata_menu,
         "Redownloader": redownloader.redownloaderMenu,
         "Settings": settings.settings_menu,
     }

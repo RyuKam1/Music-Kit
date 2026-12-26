@@ -254,6 +254,28 @@ def fetch_lyrics(title, artist=None, duration=None):
     return None
 
 
+def has_lyrics(path):
+    from mutagen import File
+
+    try:
+        audio = File(path)
+    except Exception:
+        return False
+    if audio is None:
+        return False
+    tags = getattr(audio, "tags", None)
+    if tags is not None and hasattr(tags, "getall") and tags.getall("USLT"):
+        return True
+    for key in ("©lyr", "lyrics", "LYRICS", "WM/Lyrics", "unsyncedlyrics"):
+        try:
+            value = audio.get(key) if hasattr(audio, "get") else None
+        except Exception:
+            value = None
+        if value:
+            return True
+    return False
+
+
 def embed_lyrics(path, lyrics):
     from mutagen import File
     from mutagen.id3 import USLT
@@ -627,11 +649,8 @@ def spotify_download(job, stop, song, folder, prefs):
     if not prefs.artwork:
         song.cover_url = None
     engine.known_songs = {}
-    if job.playlist or not prefs.lyrics:
-        engine.lyrics_providers = []
-        job.progress = "Getting audio"
-    else:
-        job.progress = "Getting lyrics"
+    engine.lyrics_providers = []
+    job.progress = "Getting audio"
     handler = Handler(simple_tui=True, update_callback=update, web_ui=True)
     handler.progress_tracker.songs = {}
     handler.set_song_count(1)
@@ -643,7 +662,7 @@ def spotify_download(job, stop, song, folder, prefs):
         job.name = song.display_name
         remember_source(job, song.download_url or job.preview_url, "Spotify")
         job.source_url = song.url or job.preview_url or job.source_url
-        if job.playlist and prefs.lyrics:
+        if prefs.lyrics and Path(path).suffix.lower() != ".aac":
             job.lyrics_query = (song,)
         return Path(path)
     finally:
@@ -651,9 +670,22 @@ def spotify_download(job, stop, song, folder, prefs):
 
 
 def add_spotify_lyrics(job):
+    if job.path and has_lyrics(job.path):
+        return
     if len(job.lyrics_query) != 1:
         return add_youtube_lyrics(job)
-    lyrics = load_spotdl().downloader.search_lyrics(*job.lyrics_query)
+    song = job.lyrics_query[0]
+    lyrics = None
+    try:
+        lyrics = load_spotdl().downloader.search_lyrics(song)
+    except Exception:
+        lyrics = None
+    if not lyrics:
+        lyrics = fetch_lyrics(
+            getattr(song, "name", None) or job.name,
+            getattr(song, "artist", None),
+            getattr(song, "duration", None),
+        )
     if not lyrics or not embed_lyrics(job.path, lyrics):
         job.message = f"{job.path} · No lyrics found"
 

@@ -9,7 +9,7 @@ from tkinter import filedialog
 
 from menus import select
 from progress import Progress
-from settings import worker_limit
+from settings import center_dialog, place_dialog_parent, worker_limit
 
 AUDIO_MAP = ["-map", "0:a:0", "-map_metadata", "0", "-map_chapters", "0"]
 
@@ -80,32 +80,30 @@ def verify_output(file_path: Path) -> bool:
     return bool(probe_streams(file_path, "-select_streams", "a", "-show_entries", "stream=codec_type"))
 
 
-def selectAudioFiles(extra_extensions=()) -> list[str]:
+def audio_filetypes(extra_extensions=()):
     supported_extensions = sorted({output_extension(fmt) for fmt in format_profiles}.union(extra_extensions))
-
     all_exts = " ".join(f"*.{ext}" for ext in supported_extensions)
-
-    fileTypes = [("Supported Audio", all_exts)] + [
+    return [("Supported Audio", all_exts)] + [
         (f"{ext.upper()} files", f"*.{ext}")
         for ext in supported_extensions
     ]
 
+
+def _pick_audio(title, extra_extensions=(), *, multiple=True):
+    fileTypes = audio_filetypes(extra_extensions)
     root = None
 
     try:
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
-
-        filePaths = filedialog.askopenfilenames(
-            title="Select audio file(s)",
-            filetypes=fileTypes
-        )
-
+        place_dialog_parent(root)
+        center_dialog(title)
+        picker = filedialog.askopenfilenames if multiple else filedialog.askopenfilename
+        chosen = picker(parent=root, title=title, filetypes=fileTypes)
     except tk.TclError as e:
         print(f"File selection error: {e}")
         return []
-
     finally:
         if root is not None:
             try:
@@ -113,11 +111,19 @@ def selectAudioFiles(extra_extensions=()) -> list[str]:
             except tk.TclError:
                 pass
 
-    if not filePaths:
+    if not chosen:
         print("No file selected.")
         return []
+    return list(chosen) if multiple else [chosen]
 
-    return list(filePaths)
+
+def selectAudioFiles(extra_extensions=()) -> list[str]:
+    return _pick_audio("Select audio file(s)", extra_extensions, multiple=True)
+
+
+def selectAudioFile(extra_extensions=()) -> str:
+    paths = _pick_audio("Select an audio file", extra_extensions, multiple=False)
+    return paths[0] if paths else ""
 
 
 def convert(target_format: str) -> list[str]:

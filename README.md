@@ -4,7 +4,7 @@ Music Kit is a Windows terminal toolkit for downloading, keeping, converting, an
 
 ### Currently
 
-This version downloads audio from YouTube, Spotify, SoundCloud, Apple Music, Tidal, Deezer, TikTok, Instagram, Facebook, Bandcamp, Mixcloud, and Audiomack, with album covers and lyrics built into the file, plus converting audio files between formats and saving YouTube videos.
+This version downloads audio from YouTube, Spotify, SoundCloud, Apple Music, Tidal, Deezer, TikTok, Instagram, Facebook, Bandcamp, Mixcloud, and Audiomack, with album covers and lyrics built into the file, plus converting audio files between formats, editing metadata and covers, and saving YouTube videos.
 
 ## What you need
 
@@ -17,6 +17,7 @@ This version downloads audio from YouTube, Spotify, SoundCloud, Apple Music, Tid
 
 - [Download music](#download-music) from several platforms by pasting a link
 - [Convert files](#convert-files) to another audio format
+- [Edit metadata](#edit-metadata) and cover art on a saved file
 - [Redownload songs](#redownload-songs) that are broken or wrong
 
 Also: [Setup](#setup) · [Run it](#run-it) · [Where do my songs go?](#where-do-my-songs-go) · [If something breaks](#if-something-breaks) · [License](#license)
@@ -133,6 +134,18 @@ Pick **Convert** from the menu, choose the format you want (type it or pick it, 
 
 **Heads up:** converting can't add quality that wasn't there. An mp3 turned into flac is just a bigger mp3. Lossless to anything is the clean direction.
 
+## Edit metadata
+
+Pick **Metadata Editor** and select one or more songs. One song lists what was imported: title, artist, album, cover, lyrics, description, and tag count. Then a window opens for that file. Several songs opens a batch window. Check only the fields that should change, then save. A blank checked field clears that value on every selected song.
+
+- The left side shows the cover, its format and size, and buttons to replace, extract, or remove it. Click the image to view it larger.
+- **Details** edits title, artist, album, album artist, year, track, disc, genre, composer, and a short multiline comment.
+- **Lyrics** and **Description** are full text editors for whatever is stored in the file.
+- **All tags** lists every stored field: the group, what it is, the raw name it is stored as, and the value inside. Extra comments and lyrics show their description or language in the name. A bullet marks a row that Save will change. Double-click a value, or select a row and press F2 or Enter, to edit it in the row. Enter keeps a single-line change, Ctrl+Enter keeps a longer one, and Escape cancels the edit. **Add tag** stores a custom tag. **Remove tag** or Delete clears the selected tag. Drag the header edges to resize the first three columns; those widths are remembered. Lyrics stay inside the visible width, and hovering a shortened lyrics value shows the full line. Other long values stay complete, and the horizontal scrollbar reaches them.
+- **Save** writes the file. **Revert** reloads it. **Ctrl+S** saves. Closing with unsaved changes asks first.
+
+The original audio is not re-encoded.
+
 ## Redownload songs
 
 Pick **Redownloader** and select one or more songs in the same file picker as the converter. At **Save redownloads separately?**, click a choice or use the arrow keys or a shortcut followed by Enter:
@@ -188,7 +201,6 @@ Open **Settings** from the main menu. Choices are saved between launches.
 ## Coming Soon
 
 Amazon Music.
-Metadata and cover editor.
 Media player, and visualizer.
 Custom sorting for songs.
 Stem splitter.
