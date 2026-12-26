@@ -12,9 +12,11 @@ from rapidfuzz import fuzz
 
 import downloader
 from download_queue import with_retries
+from platforms import DIRECT, detect_source
 from settings import Preferences
 from song_match import (BATCH_THRESHOLD, REMASTER, SINGLE_THRESHOLD, VERSIONS, YT_OPTIONS,
                         Match, clean_name, normalize, youtube_entries)
+from source_tags import read_source, write_source
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,9 @@ class Job:
     chosen: Match | None = None
     message: str = ""
     original_stat: os.stat_result | None = None
+    source_platform: str = ""
+    source_url: str = ""
+    audio_url: str = ""
 
     @property
     def name(self):
@@ -200,6 +205,9 @@ def download_track(job, settings, folder, stop):
     if len(paths) != 1 or not Path(paths[0]).is_file():
         raise RuntimeError("Download did not produce a single audio file.")
     path = Path(paths[0])
+    audio_url = info.get("webpage_url") or job.chosen.url
+    write_source(path, job.source_platform or detect_source(audio_url) or "Youtube",
+                 job.source_url or audio_url, audio_url)
     if settings.prefs.lyrics and settings.codec != "aac" and not stop.is_set():
         job.progress = "Adding lyrics"
         artist = info.get("artist") or job.song.artist or job.chosen.channel.removesuffix(" - Topic")
@@ -210,6 +218,8 @@ def download_track(job, settings, folder, stop):
                 downloader.embed_lyrics(path, lyrics)
             except (mutagen.MutagenError, OSError, ValueError, TypeError):
                 pass  # Optional lyrics should not block an otherwise valid download.
+        write_source(path, job.source_platform or detect_source(audio_url) or "Youtube",
+                     job.source_url or audio_url, audio_url)
     return path, info.get("duration") or job.chosen.duration
 
 
@@ -224,7 +234,7 @@ def verify_audio(path, expected):
         raise ValueError("Missing or unreadable audio stream.")
     duration = float(lines[-1])
     if duration <= 0 or (expected and abs(expected - duration) > max(5, expected * .02)):
-        raise ValueError("Downloaded duration does not match the YouTube track.")
+        raise ValueError("Downloaded duration does not match the original track.")
     decode = subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(path),
          "-map", "0:a:0", "-f", "null", "-"],
@@ -291,6 +301,22 @@ def process(job, settings, stop: Event, action="search", manual="", *,
     if job.song is None:
         job.original_stat = job.path.stat()
         job.song = read_song(job.path)
+        saved = read_source(job.path)
+        job.source_platform = saved.get("platform", "")
+        job.source_url = saved.get("url", "")
+        job.audio_url = saved.get("audio", "")
+    stored = stored_source(job)
+    if stored and action != "accept" and not manual and action != "decline":
+        job.chosen = stored
+        job.matches = [stored]
+        job.message = f"Saved source: {job.source_platform or stored.channel} · {stored.url}"
+        if settings.mode == "dry":
+            return "Matched"
+        if stop.is_set():
+            return "Cancelled"
+        if on_download:
+            on_download()
+        return save_download(job, settings, stop)
     if action != "accept":
         find_matches(job, stop, manual, threshold, settings.prefs.retries)
         if not job.matches:
@@ -305,7 +331,21 @@ def process(job, settings, stop: Event, action="search", manual="", *,
         return "Cancelled"
     if on_download:
         on_download()
+    return save_download(job, settings, stop)
 
+
+def stored_source(job):
+    audio = job.audio_url or ""
+    platform = job.source_platform or detect_source(job.source_url) or detect_source(audio)
+    if not audio and platform in DIRECT:
+        audio = job.source_url
+    if not audio:
+        return None
+    return Match("", job.song.title or job.name, job.source_platform or platform or "Saved source",
+                 job.song.duration, 100, source_url=audio)
+
+
+def save_download(job, settings, stop):
     with TemporaryDirectory(prefix=".music-kit-", dir=job.path.parent) as workspace:
         def fetch():
             folder = Path(mkdtemp(dir=workspace))
