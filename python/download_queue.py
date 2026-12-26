@@ -19,6 +19,7 @@ from prompt_toolkit.widgets import TextArea
 
 from progress import Timer, progress_bar, timed_status
 from song_match import Match, search_candidates
+from source_tags import stamp_job
 
 
 STYLE = Style.from_dict({
@@ -61,6 +62,9 @@ class Track:
     metadata: object = None
     collection: str = ""
     filename: str = ""
+    source_platform: str = ""
+    source_url: str = ""
+    audio_url: str = ""
 
 
 class NeedsReview(Exception):
@@ -99,6 +103,7 @@ def save_track(job, download, stop):
     job.path = download(job, stop)
     if not job.path or not job.path.is_file():
         raise RuntimeError("No audio file was saved.")
+    stamp_job(job)
     job.message = str(job.path)
 
 
@@ -107,6 +112,7 @@ def finish_lyrics(job, finish):
         finish(job)
     except Exception as error:
         job.message = f"{job.path} · Lyrics unavailable: {error}"
+    stamp_job(job)
 
 
 def clean(text):

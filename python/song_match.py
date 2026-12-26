@@ -51,10 +51,11 @@ class Match:
     channel: str
     duration: float
     score: int
+    source_url: str = ""
 
     @property
     def url(self):
-        return f"https://www.youtube.com/watch?v={self.video_id}"
+        return self.source_url or f"https://www.youtube.com/watch?v={self.video_id}"
 
 
 def youtube_url(text):

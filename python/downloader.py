@@ -18,10 +18,12 @@ import spotify_config
 from download_files import set_filename, staged_download
 from download_queue import (DownloadQueue, Duplicate, NeedsReview, Track, clean, finish_lyrics,
                             save_track, with_retries)
-from menus import confirm, select
+from menus import confirm
+from platforms import ANY, CATALOG, DIRECT, MENU, catalog_tracks, detect_source, media_tracks, require_source
 from progress import Progress
 from settings import BITRATES, DEFAULT_FOLDER, preferences, worker_limit
-from song_match import VERSIONS, Match, QuietLogger, normalize, search_score
+from song_match import VERSIONS, Match, QuietLogger, normalize, search_candidates, search_score
+from source_tags import remember_source
 
 _spotdl = None
 
@@ -45,10 +47,11 @@ SPOTIFY_FORMATS = {
     "wav": ("PCM, huge, few tags", False),
 }
 
-SOURCES = {"Youtube": YT_FORMATS, "Spotify": SPOTIFY_FORMATS}
+SOURCES = {source: SPOTIFY_FORMATS if source == "Spotify" else YT_FORMATS for source in (*MENU, ANY)}
 ALL_FORMATS = YT_FORMATS.keys() | SPOTIFY_FORMATS.keys()
 VBR_OK = {"mp3", "m4a", "aac", "vorbis"}
 HELP = ("-h", "-help", "help")
+PLATFORMS = ("-p", "-platforms")
 
 
 def parse_query(text, source, prefs):
@@ -57,7 +60,7 @@ def parse_query(text, source, prefs):
     codec = prefs.codec(source)
     quality = prefs.quality
     query = text.strip()
-    aliases = {"ogg": "vorbis"} if source == "Youtube" else {"vorbis": "ogg"}
+    aliases = {"vorbis": "ogg"} if source == "Spotify" else {"ogg": "vorbis"}
     first = aliases.get(parts[0].lower(), parts[0].lower()) if parts else ""
     second = aliases.get(parts[1].lower(), parts[1].lower()) if len(parts) > 1 else ""
     if first in formats:
@@ -70,13 +73,23 @@ def parse_query(text, source, prefs):
         codec = second
         query = parts[2] if len(parts) == 3 else ""
     if not query:
-        raise ValueError("Enter a link or song name. Type -h for help.")
+        raise ValueError("Paste a link. Type -h for help or -p for platforms.")
+    if source == ANY:
+        if query.startswith("spotify:"):
+            detected = "Spotify"
+        elif not query.startswith(("http://", "https://")):
+            raise ValueError("Paste a link. Type -p to list supported platforms.")
+        else:
+            detected = detect_source(query)
+        if not detected:
+            raise ValueError("That link is not supported. Type -p to list supported platforms.")
+        return parse_query(text if codec == prefs.codec(detected) else f"{codec} {query}", detected, prefs)
     if codec not in formats:
         raise ValueError(f"Unsupported format on {source}. Try: " + ", ".join(formats))
     if not formats[codec][1]:
         quality = 0
     elif not 32 <= quality <= 320:
-        vbr = source == "Youtube" and codec in VBR_OK
+        vbr = source != "Spotify" and codec in VBR_OK
         if not vbr or not 0 <= quality <= 10:
             raise ValueError("Enter 32–320 kbps" + (" or 0–10 VBR." if vbr else "."))
     return quality, codec, query
@@ -107,7 +120,7 @@ class QueryValidator(Validator):
 
     def validate(self, document):
         text = document.text.strip()
-        if text.lower() in HELP:
+        if text.lower() in HELP or text.lower() in PLATFORMS:
             return
 
         try:
@@ -135,13 +148,17 @@ def ask_query(source, prefs):
                 mouse_support=True,
                 validator=QueryValidator(source, prefs),
                 validate_while_typing=False,
-                bottom_toolbar=f"Default: {codec.upper()} · {quality}   Tab: formats   -h: help   Esc: back",
+                bottom_toolbar=f"Default: {codec.upper()} · {quality}   Tab: formats   -p: platforms   -h: help   Esc: back",
             )
         except (KeyboardInterrupt, EOFError):
             return None
 
-        if line.strip().lower() in HELP:
+        command = line.strip().lower()
+        if command in HELP:
             printHelp(source)
+            continue
+        if command in PLATFORMS:
+            printPlatforms()
             continue
 
         return parse_query(line, source, prefs)
@@ -223,21 +240,31 @@ def embed_lyrics(path, lyrics):
     return True
 
 
-def printHelp(source):
-    formats = SOURCES[source]
+def printPlatforms():
+    print("\nSUPPORTED PLATFORMS:\n")
+    for name in MENU:
+        print(f"  {name}")
+    print("\nPaste a link from one of these. Type -p or -platforms to show this list again.\n")
 
-    print(f"""
+
+def printHelp(source):
+    print("""
 
 SYNTAX:
-    <URL or song name>                 use saved format and quality
-    <format> <URL or song name>        change format for this download
-    <quality> <format> <URL or name>   override both for this download
+    <URL>                              use saved format and quality
+    <format> <URL>                     change format for this download
+    <quality> <format> <URL>           override both for this download
+    -p, -platforms                     list supported platforms
 
 
-SUPPORTED DOWNLOAD FORMATS ({source}):
+SUPPORTED DOWNLOAD FORMATS:
 """)
-    for name, (desc, lossy) in formats.items():
-        print(f"  {name:<10}{desc:<30}{'Lossy' if lossy else 'Lossless'}")
+    print("  Most sources")
+    for name, (desc, lossy) in YT_FORMATS.items():
+        print(f"    {name:<10}{desc:<30}{'Lossy' if lossy else 'Lossless'}")
+    print("  Spotify")
+    for name, (desc, lossy) in SPOTIFY_FORMATS.items():
+        print(f"    {name:<10}{desc:<30}{'Lossy' if lossy else 'Lossless'}")
 
     print("""
 QUALITY:
@@ -250,9 +277,8 @@ QUALITY:
   For FLAC, ALAC and WAV, quality is ignored.
   Change the default bitrate in Settings → Download quality.
 """)
-    if source == "Youtube":
-        print("""  MP3, M4A, AAC and Vorbis also support quality values from 0 to 10.
-  Lower is better. You can also specify a bitrate.
+    print("""  MP3, M4A, AAC and Vorbis also support quality values from 0 to 10,
+  except on Spotify. Lower is better. You can also specify a bitrate.
 """)
 
     print("""NOTE:
@@ -363,10 +389,12 @@ def youtube_download(job, stop, quality, codec, folder, prefs):
         progress_hooks=[progress],
         postprocessor_hooks=[postprocess], post_hooks=[paths.append],
     )
+    audio_url = job.chosen.url if job.chosen else job.target
     with yt_dlp.YoutubeDL(options) as client:
-        info = client.extract_info(job.chosen.url if job.chosen else job.target, download=True)
+        info = client.extract_info(audio_url, download=True)
     if not info or len(paths) != 1:
         raise RuntimeError("No audio found for this song.")
+    remember_source(job, info.get("webpage_url") or audio_url)
     filename(info)
     job.name = info.get("title") or job.name
     artist = info.get("artist") or (info.get("uploader") or "").removesuffix(" - Topic")
@@ -494,6 +522,8 @@ def spotify_download(job, stop, song, folder, prefs):
         if not path:
             raise RuntimeError(engine.errors[-1] if engine.errors else "No audio found.")
         job.name = song.display_name
+        remember_source(job, song.download_url or job.preview_url, "Spotify")
+        job.source_url = song.url or job.preview_url or job.source_url
         if job.playlist and prefs.lyrics:
             job.lyrics_query = (song,)
         return Path(path)
@@ -662,23 +692,72 @@ def spotiDownload(quality, fileForm, link, prefs):
         downloads.pool.shutdown(wait=False, cancel_futures=True)
 
 
+def catalog_matches(job):
+    song = job.target
+    query = job.query or f"{song['artist']} {song['title']}".strip()
+    matches = []
+    for match in search_candidates(query):
+        score = match.score
+        if song.get("duration") and match.duration and abs(match.duration - song["duration"]) > 7:
+            score = max(0, score - 25)
+        matches.append(Match(match.video_id, match.title, match.channel, match.duration, score))
+    return sorted(matches, key=lambda match: match.score, reverse=True)
+
+
+def catalog_download(job, stop, quality, codec, folder, prefs):
+    if stop.is_set():
+        raise InterruptedError("Cancelled")
+    if not job.chosen:
+        job.progress = "Searching YouTube"
+        job.matches = catalog_matches(job)
+        if not job.matches:
+            raise NeedsReview("No audio match. Check other versions or search manually.")
+        best = job.matches[0]
+        threshold = prefs.batch_threshold if job.playlist else prefs.single_threshold
+        job.chosen = best
+        job.score = best.score
+        if best.score < threshold:
+            raise NeedsReview(f"Possible match: {best.title} / {best.channel}")
+    return youtube_download(job, stop, quality, codec, folder, prefs)
+
+
+def mediaDownload(source, quality, fileForm, link, prefs):
+    codec = "vorbis" if fileForm == "ogg" else fileForm
+    allow_single = source == "Youtube" and "/playlist" not in link
+    run_download(f"{source}  /  {fileForm.upper()}", link, lambda: media_tracks(source, link),
+                 lambda job, stop, folder: youtube_download(job, stop, quality, codec, folder, prefs),
+                 add_youtube_lyrics, prefs, allow_single=allow_single)
+
+
+def catalogDownload(source, quality, fileForm, link, prefs):
+    codec = "vorbis" if fileForm == "ogg" else fileForm
+    run_download(f"{source}  /  {fileForm.upper()}", link, lambda: catalog_tracks(source, link),
+                 lambda job, stop, folder: catalog_download(job, stop, quality, codec, folder, prefs),
+                 add_youtube_lyrics, prefs)
+
+
 def downloaderMenu():
-    handlers = {"Youtube": ytDownload, "Spotify": spotiDownload}
-
-    selected = select(
-        "Choose an option:",
-        choices=[*handlers, "SoundCloud", "Apple Music", "Exit"],
-        pointer="👉"
-    ).ask()
-
-    if selected in ("Exit", None):
-        return
-    if selected not in handlers:
-        print(f"{selected} is not available at the moment :(")
-        return
-
     prefs = preferences()
-    print("Paste a link or type a song name. Add a format first to override the default, e.g. flac <link>.")
-    params = ask_query(selected, prefs)
-    if params:
-        handlers[selected](*params, prefs)
+    print("Paste a link. Add a format first to override the default, e.g. flac <link>.")
+    print("Type -p to list platforms, -h for help, or Esc to go back.")
+    params = ask_query(ANY, prefs)
+    if not params:
+        return
+    quality, file_form, link = params
+    source = "Spotify" if link.startswith("spotify:") else detect_source(link)
+    if not source:
+        print("That link is not supported. Type -p to list supported platforms.")
+        return
+    try:
+        require_source(source, link)
+    except ValueError as error:
+        print(error)
+        return
+    if source == "Youtube":
+        ytDownload(quality, file_form, link, prefs)
+    elif source == "Spotify":
+        spotiDownload(quality, "ogg" if file_form == "vorbis" else file_form, link, prefs)
+    elif source in DIRECT:
+        mediaDownload(source, quality, file_form, link, prefs)
+    elif source in CATALOG:
+        catalogDownload(source, quality, file_form, link, prefs)

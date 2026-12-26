@@ -50,7 +50,9 @@ class Preferences:
     retries: int = 0
 
     def codec(self, source):
-        return "vorbis" if source == "Youtube" and self.format == "ogg" else self.format
+        if self.format != "ogg":
+            return self.format
+        return "ogg" if source == "Spotify" else "vorbis"
 
 
 def load_settings():
