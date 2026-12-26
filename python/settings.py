@@ -1,8 +1,12 @@
+import ctypes
 import json
 import os
 import re
 import shutil
+import threading
+import time
 import webbrowser
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -176,6 +180,137 @@ def spotify_menu():
         return
 
 
+class _Rect(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", _Rect),
+        ("rcWork", _Rect),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _window_ready(hwnd):
+    user32 = ctypes.windll.user32
+    if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return False
+    rect = _Rect()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    return rect.right - rect.left >= 200 and rect.bottom - rect.top >= 100
+
+
+def terminal_window():
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    foreground = user32.GetForegroundWindow()
+    if _window_ready(foreground):
+        return foreground
+    console = ctypes.windll.kernel32.GetConsoleWindow()
+    if _window_ready(console):
+        return console
+    return foreground or None
+
+
+def _monitor_work(hwnd):
+    user32 = ctypes.windll.user32
+    monitor = user32.MonitorFromWindow(hwnd or 0, 2)
+    info = _MonitorInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        return info.rcWork
+    return _Rect(0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+
+
+def _dialog_window(title):
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        class_name = ctypes.create_unicode_buffer(32)
+        user32.GetClassNameW(hwnd, class_name, 32)
+        if class_name.value != "#32770":
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        caption = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, caption, length + 1)
+        if caption.value != title:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(callback, 0)
+    return found[0] if found else None
+
+
+def _center_dialog(title, anchor):
+    work = _monitor_work(anchor)
+    user32 = ctypes.windll.user32
+    last_size = None
+    stable = 0
+    for _ in range(80):
+        hwnd = _dialog_window(title)
+        if hwnd:
+            rect = _Rect()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                width = rect.right - rect.left
+                height = rect.bottom - rect.top
+                if width >= 200 and height >= 100:
+                    size = (width, height)
+                    x = work.left + max(0, (work.right - work.left - width) // 2)
+                    y = work.top + max(0, (work.bottom - work.top - height) // 2)
+                    if (rect.left, rect.top) != (x, y):
+                        user32.SetWindowPos(hwnd, 0, x, y, 0, 0, 0x0005)
+                    if size == last_size:
+                        stable += 1
+                        if stable >= 4:
+                            return
+                    else:
+                        stable = 0
+                        last_size = size
+        time.sleep(0.03)
+    return
+
+
+def center_dialog(title, anchor=None):
+    if os.name != "nt":
+        return
+    hwnd = anchor if anchor is not None else terminal_window()
+    threading.Thread(target=_center_dialog, args=(title, hwnd), daemon=True).start()
+
+
+def place_dialog_parent(root, anchor=None):
+    if os.name != "nt":
+        return
+    work = _monitor_work(anchor if anchor is not None else terminal_window())
+    root.geometry(f"1x1+{(work.left + work.right) // 2}+{(work.top + work.bottom) // 2}")
+
+
+def screen_work(anchor=None):
+    work = _monitor_work(anchor if anchor is not None else terminal_window())
+    return work.left, work.top, work.right, work.bottom
+
+
+def same_screen(x, y, width, height, anchor=None):
+    if os.name != "nt":
+        return True
+    user32 = ctypes.windll.user32
+    hwnd = anchor if anchor is not None else terminal_window()
+    point = wintypes.POINT(int(x + width // 2), int(y + height // 2))
+    return user32.MonitorFromPoint(point, 2) == user32.MonitorFromWindow(hwnd or 0, 2)
+
+
 def choose_folder(current):
     from tkinter import TclError, Tk, filedialog
 
@@ -189,6 +324,8 @@ def choose_folder(current):
         root = Tk()
         root.withdraw()
         root.attributes("-topmost", True)
+        place_dialog_parent(root)
+        center_dialog("Download location")
         return filedialog.askdirectory(parent=root, title="Download location", initialdir=current) or None
     except TclError as error:
         print(f"Cannot open folder picker: {error}")
