@@ -6,13 +6,12 @@ def main_menu(options):
 
     menu = select(
         "What would you like to do? Choose an option:",
-        choices=[*options, "Exit (Q / Esc)"],
+        choices=[*options, "Exit (Ctrl+Q / Esc)"],
         pointer="➜ ",
     )
 
     @menu.application.key_bindings.add("escape", eager=True)
-    @menu.application.key_bindings.add("q", eager=True)
-    @menu.application.key_bindings.add("Q", eager=True)
+    @menu.application.key_bindings.add("c-q", eager=True)
     def exit_menu(event):
         event.app.exit()
 
@@ -36,7 +35,7 @@ def main():
 
     print(banner)
     options = {
-        "Music Downloader": downloader.downloaderMenu,
+        "Downloader": downloader.downloaderMenu,
         "Format Converter": converter.converterMenu,
         "Redownloader": redownloader.redownloaderMenu,
         "Settings": settings.settings_menu,

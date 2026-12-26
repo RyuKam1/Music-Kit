@@ -5,7 +5,12 @@ import webbrowser
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 
+from mutagen import File
+from mutagen.id3 import TXXX
+from mutagen.mp4 import MP4
 from prompt_toolkit.application import Application
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
@@ -19,7 +24,7 @@ from prompt_toolkit.widgets import TextArea
 
 from progress import Timer, progress_bar, timed_status
 from song_match import Match, search_candidates
-from source_tags import stamp_job
+from settings import DEFAULT_FOLDER, DEFAULT_VIDEO_FOLDER
 
 
 STYLE = Style.from_dict({
@@ -102,7 +107,7 @@ def clock(seconds):
 def save_track(job, download, stop):
     job.path = download(job, stop)
     if not job.path or not job.path.is_file():
-        raise RuntimeError("No audio file was saved.")
+        raise RuntimeError("No file was saved.")
     stamp_job(job)
     job.message = str(job.path)
 
@@ -557,3 +562,167 @@ class DownloadQueue:
                 timer = self.track_timers.get(id(job))
                 elapsed = f" ({timer})" if timer else ""
                 print(f"{clean(job.name)}{elapsed}: {clean(job.message)}")
+
+
+PLATFORM = "MUSICKIT_PLATFORM"
+URL = "MUSICKIT_URL"
+AUDIO = "MUSICKIT_AUDIO"
+KEYS = (PLATFORM, URL, AUDIO)
+
+
+def _text(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, (list, tuple)):
+        return _text(value[0]) if value else ""
+    return str(value or "")
+
+
+def write_source(path, platform, url, audio=""):
+    if not path or not url:
+        return False
+    try:
+        tags = File(path)
+        if tags is None:
+            return False
+        values = {PLATFORM: platform or "", URL: url, AUDIO: audio or url}
+        if isinstance(tags, MP4) or path.suffix.lower() in {".m4a", ".mp4", ".alac"}:
+            if tags.tags is None:
+                tags.add_tags()
+            for key, value in values.items():
+                tags[f"----:com.apple.iTunes:{key}"] = [value.encode("utf-8")]
+        elif hasattr(tags, "tags") and (tags.tags is None or tags.tags.__class__.__name__ == "ID3" or path.suffix.lower() in {".mp3", ".wav", ".aiff", ".aif"}):
+            if tags.tags is None:
+                tags.add_tags()
+            for key, value in values.items():
+                tags.tags.delall(f"TXXX:{key}")
+                tags.tags.add(TXXX(encoding=3, desc=key, text=value))
+        else:
+            for key, value in values.items():
+                tags[key] = value
+        tags.save()
+        return True
+    except Exception:
+        return False
+
+
+def read_source(path):
+    try:
+        tags = File(path)
+    except Exception:
+        return {}
+    if tags is None:
+        return {}
+    found = {}
+    if isinstance(tags, MP4):
+        for key in KEYS:
+            found[key] = _text(tags.get(f"----:com.apple.iTunes:{key}"))
+    elif getattr(tags, "tags", None) is not None and hasattr(tags.tags, "getall"):
+        for key in KEYS:
+            frames = tags.tags.getall(f"TXXX:{key}")
+            found[key] = _text(frames[0].text) if frames else ""
+    else:
+        for key in KEYS:
+            found[key] = _text(tags.get(key))
+    if not found.get(URL) and not found.get(AUDIO):
+        return {}
+    return {
+        "platform": found.get(PLATFORM, ""),
+        "url": found.get(URL, ""),
+        "audio": found.get(AUDIO, "") or found.get(URL, ""),
+    }
+
+
+def remember_source(job, audio_url, platform=""):
+    from platforms import detect_source
+
+    job.audio_url = audio_url or job.audio_url
+    job.source_url = job.source_url or job.preview_url or audio_url
+    job.source_platform = platform or job.source_platform or detect_source(job.source_url) or detect_source(audio_url) or ""
+
+
+def stamp_job(job):
+    url = job.source_url or job.preview_url
+    audio = job.audio_url or url
+    if job.path and url:
+        write_source(job.path, job.source_platform, url, audio)
+
+
+VIDEO_SUFFIXES = {".mp4", ".webm", ".mkv"}
+
+
+def output_root(prefs, suffix):
+    if suffix.lower() not in VIDEO_SUFFIXES:
+        return prefs.folder
+    if prefs.folder.resolve() == DEFAULT_FOLDER.resolve():
+        return DEFAULT_VIDEO_FOLDER
+    return prefs.folder.parent / "OutputVideo"
+
+
+def safe_name(text, fallback, limit):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text or "").strip()[:limit].rstrip(" .")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)\d", name.split(".")[0], re.I):
+        name = "_" + name
+    return name or fallback
+
+
+def set_filename(job, prefs, folder, codec, artist, title):
+    title = title or job.name
+    if not artist or prefs.filename == "short":
+        stem = title
+    elif prefs.filename == "title":
+        stem = f"{title} - {artist}"
+    else:
+        stem = f"{artist} - {title}"
+    job.filename = safe_name(stem, "Track", 160)
+
+
+def staged_download(download, prefs):
+    publish = Lock()
+    published = set()
+
+    def attempt(job, stop):
+        destination = prefs.folder
+        playlist_name = safe_name(job.collection, "Playlist", 80) if prefs.playlist_folders and job.playlist else ""
+        if playlist_name:
+            destination /= playlist_name
+            if destination.resolve().parent != prefs.folder.resolve():
+                raise ValueError("Invalid playlist directory.")
+        destination.mkdir(parents=True, exist_ok=True)
+        job.lyrics_query = None
+        with TemporaryDirectory(dir=destination) as folder:
+            path = download(job, stop, folder=Path(folder))
+            if not path or not path.is_file() or not path.stat().st_size:
+                raise RuntimeError("No file was saved.")
+            if stop.is_set():
+                raise InterruptedError("Cancelled")
+            root = output_root(prefs, path.suffix)
+            destination = root / playlist_name if playlist_name else root
+            if playlist_name and destination.resolve().parent != root.resolve():
+                raise ValueError("Invalid playlist directory.")
+            destination.mkdir(parents=True, exist_ok=True)
+            target = destination / f"{job.filename or path.stem}{path.suffix}"
+            with publish:
+                if prefs.duplicates == "keep":
+                    stem = target.stem
+                    index = 2
+                    while target.exists() or target.is_symlink():
+                        target = target.with_stem(f"{stem} ({index})")
+                        index += 1
+                elif target in published or (prefs.duplicates == "skip" and target.exists()):
+                    raise Duplicate(f"Already exists: {target}")
+                # Do not overwrite another worker's file while it is embedding lyrics.
+                if prefs.duplicates == "overwrite":
+                    path.replace(target)
+                else:
+                    path.rename(target)
+                published.add(target)
+                return target
+
+    def save(job, stop):
+        def report(message):
+            job.progress = message
+
+        return with_retries(lambda: attempt(job, stop), prefs.retries, stop, report)
+
+    return save

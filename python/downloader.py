@@ -14,17 +14,14 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.validation import ValidationError, Validator
 
-import spotify_config
-from download_files import set_filename, staged_download
 from download_queue import (DownloadQueue, Duplicate, NeedsReview, Track, clean, finish_lyrics,
-                            save_track, with_retries)
+                            remember_source, save_track, set_filename, staged_download, with_retries)
 from menus import confirm, select
 from platforms import (ANY, CATALOG, DIRECT, MENU, as_download_link, catalog_tracks, detect_source,
                        media_tracks, pick_search_match, require_source, searchable_sources)
 from progress import Progress
-from settings import BITRATES, DEFAULT_FOLDER, preferences, worker_limit
+from settings import BITRATES, DEFAULT_FOLDER, credentials, preferences, worker_limit
 from song_match import VERSIONS, Match, QuietLogger, normalize, search_candidates, search_score
-from source_tags import remember_source
 
 _spotdl = None
 
@@ -213,7 +210,7 @@ def load_spotdl():
         from spotdl import Spotdl
         from spotdl.utils.config import DEFAULT_CONFIG
 
-        client_id, client_secret = spotify_config.credentials()
+        client_id, client_secret = credentials()
         custom = bool(client_id and client_secret)
         if custom and not spotify_login_ok(client_id, client_secret):
             print("Saved Spotify credentials were rejected. Using SpotDL defaults for this session.")
