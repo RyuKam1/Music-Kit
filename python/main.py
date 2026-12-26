@@ -1,3 +1,5 @@
+"""Music Kit: Windows terminal toolkit to download, keep, convert, and redownload music."""
+
 import bootstrap
 
 
