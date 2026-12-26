@@ -42,7 +42,7 @@ On Windows, double-click **Music Kit.bat**. The launcher opens Music Kit in a te
 
 To run it directly from the project root, use `python python/main.py`.
 
-Click an option to select it immediately, or use the arrow keys and press Enter. At the main menu, press **Q** or **Esc** to quit, or select **Exit (Q / Esc)**. If your terminal doesn't support mouse input, all keyboard controls still work.
+Click an option to select it immediately, or use the arrow keys and press Enter. At the main menu, press **Ctrl+Q** or **Esc** to quit, or select **Exit (Ctrl+Q / Esc)**. If your terminal doesn't support mouse input, all keyboard controls still work.
 
 ## Download music
 
@@ -91,7 +91,7 @@ Playlists, albums, and failed downloads also open the queue. Select a row with *
 ### YouTube
 
 - Paste a video link and it downloads that one song. Short links (`youtu.be`) and YouTube Music links work too.
-- Put `mp4`, `webm`, or `mkv` first to download the video instead of extracting audio.
+- Put `mp4`, `webm`, or `mkv` first to download the video instead of extracting audio. Video files go to `OutputVideo/`.
 - Type a song name and choose YouTube to use the top search result.
 - Paste a link that's part of a playlist and it asks if you want the whole playlist.
 - Lyrics get added in the background while the next songs download.
@@ -159,7 +159,7 @@ Each download is staged and checked for an audio stream, duration and decode err
 
 ## Where do my songs go?
 
-YouTube and Spotify downloads go to the folder in **Settings → Download location**. The default is `OutputAudio/` next to `Music Kit.bat`, regardless of which folder you launch from. Redownloads go beside the original files as described above.
+Audio downloads go to the folder in **Settings → Download location**. The default is `OutputAudio/` next to `Music Kit.bat`, regardless of which folder you launch from. YouTube video downloads go to `OutputVideo/` beside that audio folder. Redownloads go beside the original files as described above.
 
 ## Settings
 

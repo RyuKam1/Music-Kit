@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import webbrowser
 from dataclasses import dataclass
@@ -9,15 +10,18 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.application.current import get_app_session
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.validation import Validator
+from dotenv import dotenv_values
+from dotenv.main import rewrite
+from dotenv.parser import parse_stream
 from questionary import Choice
 
-import spotify_config
 from menus import select
 from song_match import BATCH_THRESHOLD, SINGLE_THRESHOLD
 
 
 SETTINGS_FILE = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".config") / "MusicKit" / "settings.json"
 DEFAULT_FOLDER = Path(__file__).resolve().parent.parent / "OutputAudio"
+DEFAULT_VIDEO_FOLDER = DEFAULT_FOLDER.parent / "OutputVideo"
 BITRATES = (320, 256, 192, 160, 128, 96, 64)
 TOGGLE = {True: "On", False: "Off"}
 CONFIDENCE = {n: f"{n}%" for n in (70, 75, 80, 85, 90, 95, 100)}
@@ -126,7 +130,7 @@ def prompt_spotify_keys():
         return PromptSession(
             f"{label}: ", is_password=True, erase_when_done=True, key_bindings=keys,
             output=get_app_session().output,
-            validator=Validator.from_callable(spotify_config.valid_key, error_message=f"Paste only the {label}."),
+            validator=Validator.from_callable(valid_key, error_message=f"Paste only the {label}."),
             validate_while_typing=False,
         ).prompt().strip()
 
@@ -138,11 +142,11 @@ def prompt_spotify_keys():
 
 
 def spotify_menu():
-    if spotify_config.from_environment():
+    if from_environment():
         print("Spotify credentials are set through environment variables. Edit them there and restart Music Kit.")
         return
 
-    pair = spotify_config.credentials()
+    pair = credentials()
     status = "Configured" if all(pair) else "Incomplete" if any(pair) else "Using defaults"
     choices = [Choice("Replace credentials" if any(pair) else "Add credentials", "edit"),
                Choice("Open Spotify Developer Dashboard", "dashboard")]
@@ -155,16 +159,16 @@ def spotify_menu():
             webbrowser.open("https://developer.spotify.com/dashboard")
             continue
         if action == "edit":
-            print(f"Saved as plain text in {spotify_config.env_path()}. Keep this file private.")
+            print(f"Saved as plain text in {env_path()}. Keep this file private.")
             new_pair = prompt_spotify_keys()
             if new_pair is None:
                 return
-            spotify_config.save_credentials(new_pair)
+            save_credentials(new_pair)
             print("Spotify credentials saved. Music Kit will use the official Spotify API.")
         elif action == "remove":
             if choose("Remove saved Spotify credentials?", ["Remove"], default="Back") != "Remove":
                 return
-            spotify_config.save_credentials(None)
+            save_credentials(None)
             print("Spotify credentials removed. Music Kit will use SpotDL defaults.")
         else:
             return
@@ -273,3 +277,51 @@ def settings_menu():
                 print(f"Could not save settings: {error}")
             else:
                 data = updated
+
+
+PYTHON_DIR = Path(__file__).resolve().parent
+KEYS = ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET")
+
+
+def env_path():
+    for name in (".env.local", ".env"):
+        for folder in (PYTHON_DIR.parent, PYTHON_DIR):
+            path = folder / name
+            if path.is_file():
+                return path
+    return PYTHON_DIR.parent / ".env.local"
+
+
+def from_environment():
+    return any(os.getenv(key) for key in KEYS)
+
+
+def credentials():
+    values = dotenv_values(env_path(), encoding="utf-8-sig")
+    return tuple((os.getenv(key) or values.get(key) or "").strip() for key in KEYS)
+
+
+def valid_key(value):
+    return bool(re.fullmatch(r"[a-zA-Z0-9_-]+", value.strip()))
+
+
+def save_credentials(pair=None):
+    if pair is not None and (len(pair) != 2 or not all(map(valid_key, pair))):
+        raise ValueError("Enter both Spotify credentials.")
+    path = env_path()
+    if path.is_symlink():
+        raise OSError("Edit the linked environment file directly.")
+    # Replace both entries in one operation, preserving unrelated settings and comments.
+    with rewrite(path, encoding="utf-8") as (source, dest):
+        if source.read(1) != "\ufeff":
+            source.seek(0)
+        needs_newline = False
+        for entry in parse_stream(source):
+            if entry.key not in KEYS:
+                dest.write(entry.original.string)
+                needs_newline = not entry.original.string.endswith("\n")
+        if pair:
+            if needs_newline:
+                dest.write("\n")
+            for key, value in zip(KEYS, pair):
+                dest.write(f"{key}={value.strip()}\n")
