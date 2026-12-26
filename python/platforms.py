@@ -5,8 +5,10 @@ import urllib.request
 from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
+from rapidfuzz import fuzz
+
 from download_queue import Track
-from song_match import QuietLogger, search_score
+from song_match import QuietLogger, normalize, search_score
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MusicKit/0.1"
 ITUNES = "https://itunes.apple.com"
@@ -16,25 +18,29 @@ ITUNES = "https://itunes.apple.com"
 DIRECT = {
     "Youtube": {
         "hosts": ("youtube.com", "youtu.be", "youtube-nocookie.com", "music.youtube.com", "m.youtube.com"),
-        "search": "ytsearch1:",
+        "search": "ytsearch5:",
     },
     "SoundCloud": {
         "hosts": ("soundcloud.com", "snd.sc", "on.soundcloud.com", "m.soundcloud.com"),
-        "search": "scsearch1:",
+        "search": "scsearch8:",
     },
     "TikTok": {"hosts": ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com", "m.tiktok.com")},
     "Instagram": {"hosts": ("instagram.com", "instagr.am")},
     "Facebook": {"hosts": ("facebook.com", "fb.watch", "fb.com", "m.facebook.com")},
-    "Bandcamp": {"hosts": ("bandcamp.com",)},
-    "Mixcloud": {"hosts": ("mixcloud.com",)},
+    "Bandcamp": {"hosts": ("bandcamp.com",), "search": True},
+    "Mixcloud": {"hosts": ("mixcloud.com",), "search": True},
     "Audiomack": {"hosts": ("audiomack.com",)},
 }
 CATALOG = {
     "Spotify": {"hosts": ("spotify.com", "open.spotify.com"), "search": True},
     "Apple Music": {"hosts": ("music.apple.com", "itunes.apple.com", "geo.music.apple.com"), "search": True},
     "Tidal": {"hosts": ("tidal.com", "listen.tidal.com")},
-    "Deezer": {"hosts": ("deezer.com", "deezer.page.link", "dzr.page.link")},
+    "Deezer": {"hosts": ("deezer.com", "deezer.page.link", "dzr.page.link"), "search": True},
 }
+
+
+def searchable_sources():
+    return [name for name in MENU if (DIRECT.get(name) or CATALOG.get(name) or {}).get("search")]
 MENU = (
     "Youtube", "Spotify", "SoundCloud", "Apple Music", "Tidal", "Deezer",
     "TikTok", "Instagram", "Facebook", "Bandcamp", "Mixcloud", "Audiomack",
@@ -44,6 +50,17 @@ ANY = "Paste any link"
 
 def is_url(text):
     return text.startswith(("http://", "https://"))
+
+
+def as_download_link(text):
+    text = (text or "").strip()
+    if text.startswith("spotify:") or is_url(text):
+        return text
+    if re.match(r"^(?:www\.)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/:?#]|$)", text, re.I):
+        url = "https://" + text
+        if detect_source(url):
+            return url
+    return ""
 
 
 def host_of(url):
@@ -80,13 +97,30 @@ def require_source(source, text):
     if found != source:
         names = ", ".join(MENU)
         if found:
-            raise ValueError(f"That link is from {found}. Choose {found}, or pick {source} and paste a {source} link.")
+            raise ValueError(f"That link is from {found}, not {source}.")
         raise ValueError(f"That link is not supported. Supported sources: {names}.")
 
 
+ALLOWED_FETCH = (
+    "itunes.apple.com", "music.apple.com", "tidal.com", "api.deezer.com", "deezer.com",
+    "deezer.page.link", "dzr.page.link", "bandcamp.com", "api.mixcloud.com",
+)
+
+
 def fetch(url, data=None):
-    request = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, "Accept": "application/json,text/html"})
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower().removeprefix("www.")
+    if parts.scheme != "https" or not any(host == item or host.endswith("." + item) for item in ALLOWED_FETCH):
+        raise ValueError("That metadata link is not allowed.")
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json,text/html"}
+    if data:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(request, timeout=20) as response:
+        final = urlsplit(response.geturl())
+        final_host = (final.hostname or "").lower().removeprefix("www.")
+        if final.scheme != "https" or not any(final_host == item or final_host.endswith("." + item) for item in ALLOWED_FETCH):
+            raise ValueError("That metadata link redirected to an unsupported site.")
         return response.read().decode("utf-8", "replace")
 
 
@@ -110,6 +144,56 @@ def iso_seconds(value):
     return hours * 3600 + minutes * 60 + seconds
 
 
+EXTRA_VERSION = re.compile(r"\b(?:mashup|tribute|podcast|bootleg|flip|minimix|mini mix|dj set)\b")
+
+
+def artist_in_query(query, artist):
+    name = normalize(artist).removesuffix(" topic").removesuffix(" vevo").strip()
+    wanted = normalize(query)
+    return bool(name) and (wanted == name or wanted.startswith(name + " ") or wanted.endswith(" " + name) or f" {name} " in f" {wanted} ")
+
+
+def search_rank(query, title, artist=""):
+    score = search_score(query, title, artist)
+    if artist_in_query(query, artist):
+        score = min(100, score + 8)
+    text = normalize(f"{title} {artist}")
+    if EXTRA_VERSION.search(text) and not EXTRA_VERSION.search(normalize(query)):
+        score = max(0, score - 30)
+    return score
+
+
+def pick_search_match(query, rows):
+    ranked = []
+    for index, row in enumerate(rows):
+        title, artist, url = row
+        if not url or not str(url).startswith("http"):
+            continue
+        ranked.append((search_rank(query, title, artist), artist_in_query(query, artist), -index, title, artist, url))
+    if not ranked:
+        return None
+    ranked.sort(reverse=True)
+    score, _, _, title, artist, url = ranked[0]
+    if score >= 80 and not artist_in_query(query, artist) and credited_title(query, title, artist):
+        score = 74
+    return score, title, artist, url
+
+
+def credited_title(query, title, artist):
+    words = normalize(query).split()
+    title_text = normalize(title)
+    artist_text = normalize(artist)
+    raw = title.casefold()
+    for size in range(1, len(words)):
+        for credit, rest in ((" ".join(words[:size]), " ".join(words[size:])),
+                             (" ".join(words[-size:]), " ".join(words[:-size]))):
+            if not rest or credit in artist_text or credit not in title_text or rest not in title_text:
+                continue
+            if f"{credit} -" in raw or f"- {credit}" in raw or f"{credit} –" in raw or f"– {credit}" in raw:
+                return True
+    return False
+
+
 def catalog_track(title, artist, url, *, duration=0, collection="", playlist=False, query=""):
     name = f"{artist} - {title}" if artist else title
     track = Track(name or url, {"title": title, "artist": artist, "duration": duration, "url": url},
@@ -120,12 +204,41 @@ def catalog_track(title, artist, url, *, duration=0, collection="", playlist=Fal
     return track
 
 
+def single_link(source, link):
+    parts = [part for part in urlsplit(link).path.split("/") if part]
+    host = host_of(link)
+    if source == "Youtube":
+        return "list=" not in link and "/playlist" not in link
+    if source == "SoundCloud":
+        return len(parts) == 2 and parts[1] not in {"sets", "likes", "reposts", "tracks", "albums", "popular-tracks"}
+    if source == "Bandcamp":
+        return "/track/" in urlsplit(link).path
+    if source == "Mixcloud":
+        return len(parts) == 2 and parts[1] not in {"playlists", "favorites", "listen-later"}
+    if source == "Audiomack":
+        return "/song/" in urlsplit(link).path
+    if source == "TikTok":
+        return host in {"vm.tiktok.com", "vt.tiktok.com"} or "/video/" in urlsplit(link).path
+    if source == "Instagram":
+        return any(part in urlsplit(link).path for part in ("/p/", "/reel/", "/reels/", "/tv/"))
+    if source == "Facebook":
+        return host == "fb.watch" or any(part in urlsplit(link).path for part in ("/videos/", "/reel/", "/watch"))
+    return False
+
+
 def media_tracks(source, link):
     require_source(source, link)
     spec = DIRECT[source]
     searching = not is_url(link)
-    if source == "Youtube" and not searching and "list=" not in link and "/playlist" not in link:
+    if not searching and single_link(source, link):
         return [Track(link, link, preview_url=link)]
+
+    if searching and source == "Bandcamp":
+        return bandcamp_search(link)
+    if searching and source == "Mixcloud":
+        return mixcloud_search(link)
+    if searching and not isinstance(spec.get("search"), str):
+        raise ValueError(f"{source} needs a link.")
 
     import yt_dlp
     query = f"{spec['search']}{link}" if searching else link
@@ -136,16 +249,20 @@ def media_tracks(source, link):
 
     entries = [entry for entry in (info.get("entries") or []) if entry]
     if searching:
-        entry = next((item for item in entries if item.get("url") or item.get("id") or item.get("webpage_url")), None)
-        if not entry and (info.get("url") or info.get("webpage_url")):
-            entry = info
-        if not entry:
+        rows = []
+        for entry in entries or ([info] if info.get("url") or info.get("webpage_url") else []):
+            url = entry.get("webpage_url") or entry.get("url") or ""
+            if url and not str(url).startswith("http"):
+                url = entry.get("webpage_url") or ""
+            title = entry.get("title") or url
+            artist = entry.get("artist") or entry.get("uploader") or entry.get("channel") or ""
+            rows.append((title, artist, url))
+        picked = pick_search_match(link, rows)
+        if not picked:
             return []
-        url = entry.get("webpage_url") or entry.get("url") or link
-        title = entry.get("title") or url
-        artist = entry.get("artist") or entry.get("uploader") or entry.get("channel") or ""
-        return [Track(title, url, score=search_score(link, title, artist), query=link,
-                      preview_url=url, message=f"Search: {link} · {artist}".strip(" ·"))]
+        score, title, artist, url = picked
+        return [Track(title, url, score=score, query=link, preview_url=url,
+                      message=f"Search: {link} · {artist}".strip(" ·"))]
 
     if info.get("_type") != "playlist" and not entries:
         url = info.get("webpage_url") or link
@@ -189,8 +306,8 @@ def apple_song(result, *, playlist=False, collection="", query=""):
     return catalog_track(title, artist, url, duration=duration, collection=collection, playlist=playlist, query=query)
 
 
-def apple_page_tracks(url, collection):
-    html = fetch(url)
+def apple_page_tracks(url, collection, html=None):
+    html = html or fetch(url)
     match = re.search(r'<script[^>]*id="serialized-server-data"[^>]*>(.*?)</script>', html, re.S)
     if not match:
         raise ValueError("Apple Music did not list the songs on that page.")
@@ -227,11 +344,19 @@ def apple_page_tracks(url, collection):
 def apple_tracks(link):
     require_source("Apple Music", link)
     if not is_url(link):
-        data = fetch_json(f"{ITUNES}/search?{urllib.parse.urlencode({'term': link, 'entity': 'song', 'media': 'music', 'limit': 1})}")
+        data = fetch_json(f"{ITUNES}/search?{urllib.parse.urlencode({'term': link, 'entity': 'song', 'media': 'music', 'limit': 8})}")
         results = [item for item in data.get("results") or [] if item.get("kind") == "song"]
-        if not results:
+        picked = pick_search_match(link, [
+            (item.get("trackName") or "", item.get("artistName") or "", item.get("trackViewUrl") or "https://music.apple.com")
+            for item in results
+        ])
+        if not picked:
             return []
-        return [apple_song(results[0], query=link)]
+        chosen = next(item for item in results
+                      if (item.get("trackName") or "") == picked[1] and (item.get("artistName") or "") == picked[2])
+        track = apple_song(chosen, query=link)
+        track.score = picked[0]
+        return [track]
 
     country = apple_country(link)
     path = urlsplit(link).path
@@ -241,8 +366,9 @@ def apple_tracks(link):
     if "/playlist/" in path and not playlist:
         raise ValueError("Library playlists stay inside the Apple Music app. Paste a public playlist, album, or song link.")
     if playlist:
-        html_title = re.sub(r"\s+on Apple Music$", "", page_title(fetch(link)) or "Playlist")
-        return apple_page_tracks(link, html_title)
+        html = fetch(link)
+        html_title = re.sub(r"\s+on Apple Music$", "", page_title(html) or "Playlist")
+        return apple_page_tracks(link, html_title, html)
     if song_id or (album and "/song/" in path):
         track_id = song_id or album.group(1)
         results = [item for item in apple_lookup([track_id], country) if item.get("kind") == "song"]
@@ -257,6 +383,47 @@ def apple_tracks(link):
             raise ValueError("Apple Music did not return songs for that album.")
         return [apple_song(item, playlist=True, collection=collection) for item in songs]
     raise ValueError("Paste an Apple Music song, album, or public playlist link.")
+
+
+def bandcamp_search(query):
+    payload = json.dumps({"search_text": query, "search_filter": "t", "full_page": True}).encode()
+    data = json.loads(fetch("https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic", payload))
+    rows = []
+    for item in (data.get("auto") or {}).get("results") or []:
+        if item.get("type") != "t":
+            continue
+        rows.append((item.get("name") or "", item.get("band_name") or "", item.get("item_url_path") or ""))
+    picked = pick_search_match(query, rows)
+    if not picked:
+        return []
+    score, title, artist, url = picked
+    if score >= 80 and not artist_in_query(query, artist):
+        rivals = [row for row in rows if normalize(row[0]) == normalize(title) and normalize(row[1]) != normalize(artist)]
+        if rivals:
+            score = 74
+    name = f"{artist} - {title}" if artist else title
+    return [Track(name, url, score=score, query=query, preview_url=url,
+                  message=f"Search: {query} · {artist}".strip(" ·"))]
+
+
+def mixcloud_search(query):
+    data = fetch_json("https://api.mixcloud.com/search/?" + urllib.parse.urlencode({
+        "q": query, "type": "cloudcast", "limit": 10,
+    }))
+    rows = []
+    for item in data.get("data") or []:
+        artist = (item.get("user") or {}).get("name") or ""
+        rows.append((item.get("name") or "", artist, item.get("url") or ""))
+    picked = pick_search_match(query, rows)
+    if not picked:
+        return []
+    score, title, artist, url = picked
+    if EXTRA_VERSION.search(normalize(url.replace("-", " ").replace("/", " "))) and not EXTRA_VERSION.search(normalize(query)):
+        score = min(score, 74)
+    score = min(score, 79)
+    name = f"{artist} - {title}" if artist else title
+    return [Track(name, url, score=score, query=query, preview_url=url,
+                  message=f"Search: {query} · {artist}".strip(" ·"))]
 
 
 def tidal_id(link, kind):
@@ -315,7 +482,10 @@ def resolve_deezer(link):
         return link
     request = urllib.request.Request(link, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=20) as response:
-        return response.geturl()
+        final = response.geturl()
+    if detect_source(final) != "Deezer":
+        raise ValueError("That Deezer short link did not open a Deezer page.")
+    return final
 
 
 def deezer_id(link, kind):
@@ -323,8 +493,100 @@ def deezer_id(link, kind):
     return match.group(1) if match else ""
 
 
+def deezer_artist_name(item):
+    return (item.get("artist") or {}).get("name") or ""
+
+
+def deezer_artist_remainder(query, artist):
+    wanted, name = normalize(query), normalize(artist)
+    if not name or name == wanted:
+        return ""
+    if wanted.startswith(name + " "):
+        return wanted[len(name):].strip()
+    if wanted.endswith(" " + name):
+        return wanted[:-len(name)].strip()
+    return ""
+
+
+def deezer_named_artists(query, songs):
+    wanted = normalize(query)
+    words = query.split()
+    probes = []
+    for size in range(len(words), 0, -1):
+        probes.append(" ".join(words[:size]))
+        if size < len(words):
+            probes.append(" ".join(words[-size:]))
+    seen, found = set(), []
+    for probe in probes:
+        key = normalize(probe)
+        if not key or key in seen or key == wanted:
+            continue
+        seen.add(key)
+        data = deezer_json("https://api.deezer.com/search/artist?" + urllib.parse.urlencode({"q": probe, "limit": 5}))
+        for item in data.get("data") or []:
+            name = normalize(item.get("name") or "")
+            rest = deezer_artist_remainder(query, name)
+            if len(name) < 3 or not rest or name in found or fuzz.ratio(key, name) < 86:
+                continue
+            titles = songs if " " in name else [song for song in songs if normalize(deezer_artist_name(song)) == name]
+            if max((fuzz.token_sort_ratio(rest, normalize(song.get("title") or "")) for song in titles), default=0) >= 70:
+                found.append(name)
+        if found or len(seen) >= 8:
+            break
+    return found
+
+
+def deezer_search_tracks(query):
+    songs, url = [], "https://api.deezer.com/search?" + urllib.parse.urlencode({"q": query, "limit": 25})
+    # Deezer can report matches and still return an empty first page.
+    for _ in range(3):
+        data = deezer_json(url)
+        songs.extend(item for item in data.get("data") or [] if item.get("type", "track") == "track")
+        if songs or not data.get("next"):
+            break
+        url = data["next"]
+    named = deezer_named_artists(query, songs) if songs else []
+    if songs and not named and len(query.split()) > 2 and data.get("next"):
+        url = data["next"]
+        data = deezer_json(url)
+        songs.extend(item for item in data.get("data") or [] if item.get("type", "track") == "track")
+        named = deezer_named_artists(query, songs)
+    for _ in range(4 if named else 0):
+        matched = [item for item in songs if normalize(deezer_artist_name(item)) in named]
+        if any(search_score(query, item.get("title") or "", deezer_artist_name(item)) >= 80 for item in matched):
+            break
+        if not data.get("next"):
+            break
+        url = data["next"]
+        data = deezer_json(url)
+        songs.extend(item for item in data.get("data") or [] if item.get("type", "track") == "track")
+    if not songs:
+        return []
+
+    pool = [item for item in songs if normalize(deezer_artist_name(item)) in named] or songs
+
+    def rank(item):
+        title = item.get("title") or ""
+        artist = deezer_artist_name(item)
+        score = search_score(query, title, artist)
+        if named and normalize(artist) not in named:
+            score = min(score, 69)
+        return score
+
+    best = max(pool, key=rank)
+    track = catalog_track(best.get("title") or query, deezer_artist_name(best),
+                          best.get("link") or query, duration=best.get("duration") or 0,
+                          collection=(best.get("album") or {}).get("title") or "", query=query)
+    track.score = rank(best)
+    if named and normalize(deezer_artist_name(best)) not in named:
+        track.message = f"Search: {query} · Deezer did not return that artist"
+    return [track]
+
+
 def deezer_tracks(link):
     require_source("Deezer", link)
+    if not is_url(link):
+        return deezer_search_tracks(link)
     link = resolve_deezer(link)
     if detect_source(link) != "Deezer":
         raise ValueError("That Deezer short link did not open a Deezer page.")

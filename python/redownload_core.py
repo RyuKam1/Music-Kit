@@ -109,7 +109,7 @@ def read_song(path):
         return song
 
 
-def score_match(song, entry):
+def score_match(song, entry, threshold=BATCH_THRESHOLD):
     title = entry.get("title") or ""
     channel = entry.get("channel") or entry.get("uploader") or ""
     duration = entry.get("duration") or 0
@@ -146,9 +146,9 @@ def score_match(song, entry):
         weight += 10
     score = round(100 * points / weight)
     if (artist and artist_score < 75) or similarity < SINGLE_THRESHOLD or (delta is not None and delta > 7):
-        score = min(score, SINGLE_THRESHOLD - 1)
+        score = min(score, min(SINGLE_THRESHOLD, threshold) - 1)
     elif not artist or artist_score < 85 or similarity < 88 or delta is None:
-        score = min(score, BATCH_THRESHOLD - 1)
+        score = min(score, threshold - 1)
     if set(VERSIONS.findall(target)) != set(VERSIONS.findall(video)):
         score = max(0, score - 30)
     if remastered != wants_remaster:
@@ -156,13 +156,13 @@ def score_match(song, entry):
     return Match(entry["id"], title, channel, duration, score)
 
 
-def search_youtube(query, song):
-    return [score_match(song, entry) for entry in youtube_entries(query)]
+def search_youtube(query, song, threshold=BATCH_THRESHOLD):
+    return [score_match(song, entry, threshold) for entry in youtube_entries(query)]
 
 
 def find_matches(job, stop, manual="", threshold=BATCH_THRESHOLD, retries=0):
     def search(text):
-        return with_retries(lambda: search_youtube(text, job.song), retries, stop,
+        return with_retries(lambda: search_youtube(text, job.song, threshold), retries, stop,
                             lambda message: setattr(job, "progress", message))
 
     queries = list(job.song.queries())

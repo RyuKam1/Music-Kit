@@ -11,7 +11,7 @@ from download_queue import DownloadQueue, FINISHED, clean, clock, fit
 from menus import confirm, select
 from progress import Progress
 from redownload_core import Job, Settings, process
-from settings import preferences
+from settings import preferences, worker_limit
 
 
 ACTIONS = {
@@ -28,7 +28,8 @@ class QueueView(DownloadQueue):
         self.settings = settings
         mode = {"copy": "Copies", "replace": "Replace + backup", "dry": "Dry run"}[settings.mode]
         jobs = [initial] if initial else [Job(Path(path)) for path in paths]
-        super().__init__(f"Redownloader  /  {mode}", jobs, process)
+        workers = 1 if len(jobs) == 1 else max(1, min(len(jobs), worker_limit()))
+        super().__init__(f"Redownloader  /  {mode}", jobs, process, workers=workers)
 
     async def process(self, job, action, text):
         prefs = self.settings.prefs
@@ -116,7 +117,7 @@ def run_redownload(paths, settings):
 
     job = Job(Path(paths[0]))
     try:
-        with Progress("Searching...", color="green", timed=True) as line:
+        with Progress("Working...", color="green", timed=True) as line:
             job.status = process(job, settings, Event(), threshold=settings.prefs.single_threshold,
                                  on_download=lambda: line.update("Downloading...", color="blue", job=job))
             if job.status in FINISHED:

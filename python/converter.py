@@ -2,11 +2,14 @@ import json
 import shutil
 import subprocess
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
 from tkinter import filedialog
 
 from menus import select
 from progress import Progress
+from settings import worker_limit
 
 AUDIO_MAP = ["-map", "0:a:0", "-map_metadata", "0", "-map_chapters", "0"]
 
@@ -141,72 +144,72 @@ def convert(target_format: str) -> list[str]:
     converted_files = []
     failed_files = []
     total = len(filePaths)
-
     supports_artwork = fmt in ARTWORK_FORMATS
+    reserved = set()
+    reserve_lock = Lock()
+    report_lock = Lock()
 
-    for idx, filePath in enumerate(filePaths, start=1):
+    def unique_output(src):
+        with reserve_lock:
+            dst = get_unique_output_path(src, output_ext)
+            counter = 2
+            while dst in reserved:
+                dst = src.with_name(f"{src.stem}_converted_{counter}.{output_ext}")
+                counter += 1
+            reserved.add(dst)
+            return dst
+
+    def convert_one(idx, filePath):
         src = Path(filePath)
-
         if not src.is_file():
-            print(f"Skipping invalid file: {src}")
-            failed_files.append(src.name)
-            continue
+            return src.name, None, f"Skipping invalid file: {src}"
 
-        dst = get_unique_output_path(src, output_ext)
-
+        dst = unique_output(src)
         cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-loglevel", "error",
-            "-nostdin",
-            "-n",
-            "-i", str(src),
-            *AUDIO_MAP,
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
+            "-i", str(src), *AUDIO_MAP,
         ]
-
         picture_indexes = get_attached_pictures(src) if supports_artwork else []
         for picture_index in picture_indexes:
             cmd.extend(["-map", f"0:{picture_index}"])
-
         if picture_indexes:
-            cmd.extend([
-                "-c:v", "copy",
-                "-disposition:v:0", "attached_pic",
-            ])
-
+            cmd.extend(["-c:v", "copy", "-disposition:v:0", "attached_pic"])
         cmd.extend(format_profiles[fmt])
         cmd.append(str(dst))
 
         try:
-            with Progress(f"[{idx}/{total}] Converting {src.name}...", color="magenta") as sp:
-                subprocess.run(cmd, capture_output=True, text=True, check=True)
-
-                if not verify_output(dst):
-                    raise RuntimeError(
-                        "Output validation failed: missing or invalid audio stream."
-                    )
-
-                sp.done(f"[{idx}/{total}] Converted {src.name}")
-
-            print(f"Saved to: {dst}")
-            converted_files.append(str(dst))
-
+            subprocess.run(cmd, capture_output=True, text=True, check=True)
+            if not verify_output(dst):
+                raise RuntimeError("Output validation failed: missing or invalid audio stream.")
+            return src.name, str(dst), None
         except FileNotFoundError:
-            print("Error: FFmpeg could not be executed.")
-            return converted_files
-
-        except (subprocess.CalledProcessError, RuntimeError) as e:
-            message = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
-            print(f"\nConversion failed for {src.name}: {message}")
-            failed_files.append(src.name)
+            return src.name, None, "Error: FFmpeg could not be executed."
+        except (subprocess.CalledProcessError, RuntimeError) as error:
+            message = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
             try:
                 dst.unlink(missing_ok=True)
             except OSError:
-                print(f"Warning: Could not remove incomplete file: {dst}")
+                message += f" Could not remove incomplete file: {dst}"
+            return src.name, None, message
+        except OSError as error:
+            return src.name, None, str(error)
 
-        except OSError as e:
-            print(f"\nFile operation failed for {src.name}: {e}")
-            failed_files.append(src.name)
+    workers = 1 if total == 1 else max(1, min(total, worker_limit()))
+    with Progress(f"Converting {total} file(s)...", color="magenta") as progress:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(convert_one, idx, path) for idx, path in enumerate(filePaths, start=1)]
+            for done, future in enumerate(as_completed(futures), start=1):
+                name, saved, error = future.result()
+                progress.update(f"Converted {done}/{total}")
+                with report_lock, progress.paused():
+                    if saved:
+                        print(f"[{done}/{total}] Saved to: {saved}")
+                        converted_files.append(saved)
+                    else:
+                        print(f"[{done}/{total}] Conversion failed for {name}: {error}")
+                        failed_files.append(name)
+        if not failed_files:
+            progress.done(f"Converted {len(converted_files)} file(s)")
 
     if failed_files:
         print("\nFailed files:")
