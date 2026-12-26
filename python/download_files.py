@@ -39,7 +39,7 @@ def staged_download(download, prefs):
         with TemporaryDirectory(dir=destination) as folder:
             path = download(job, stop, folder=Path(folder))
             if not path or not path.is_file() or not path.stat().st_size:
-                raise RuntimeError("No audio file was saved.")
+                raise RuntimeError("No file was saved.")
             if stop.is_set():
                 raise InterruptedError("Cancelled")
             target = destination / f"{job.filename or path.stem}{path.suffix}"

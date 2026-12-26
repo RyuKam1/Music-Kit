@@ -18,8 +18,9 @@ import spotify_config
 from download_files import set_filename, staged_download
 from download_queue import (DownloadQueue, Duplicate, NeedsReview, Track, clean, finish_lyrics,
                             save_track, with_retries)
-from menus import confirm
-from platforms import ANY, CATALOG, DIRECT, MENU, catalog_tracks, detect_source, media_tracks, require_source
+from menus import confirm, select
+from platforms import (ANY, CATALOG, DIRECT, MENU, as_download_link, catalog_tracks, detect_source,
+                       media_tracks, pick_search_match, require_source, searchable_sources)
 from progress import Progress
 from settings import BITRATES, DEFAULT_FOLDER, preferences, worker_limit
 from song_match import VERSIONS, Match, QuietLogger, normalize, search_candidates, search_score
@@ -37,6 +38,12 @@ YT_FORMATS = {
     "alac": ("Apple Lossless (.m4a)", False),
     "wav": ("PCM, huge, few tags", False),
 }
+VIDEO_FORMATS = {
+    "mp4": ("MP4 video", False),
+    "webm": ("WebM video", False),
+    "mkv": ("MKV video", False),
+}
+YOUTUBE_FORMATS = {**YT_FORMATS, **VIDEO_FORMATS}
 
 SPOTIFY_FORMATS = {
     "mp3": ("MP3", True),
@@ -47,8 +54,11 @@ SPOTIFY_FORMATS = {
     "wav": ("PCM, huge, few tags", False),
 }
 
-SOURCES = {source: SPOTIFY_FORMATS if source == "Spotify" else YT_FORMATS for source in (*MENU, ANY)}
-ALL_FORMATS = YT_FORMATS.keys() | SPOTIFY_FORMATS.keys()
+SOURCES = {
+    source: SPOTIFY_FORMATS if source == "Spotify" else YOUTUBE_FORMATS if source in (ANY, "Youtube") else YT_FORMATS
+    for source in (*MENU, ANY)
+}
+ALL_FORMATS = YOUTUBE_FORMATS.keys() | SPOTIFY_FORMATS.keys()
 VBR_OK = {"mp3", "m4a", "aac", "vorbis"}
 HELP = ("-h", "-help", "help")
 PLATFORMS = ("-p", "-platforms")
@@ -63,29 +73,47 @@ def parse_query(text, source, prefs):
     aliases = {"vorbis": "ogg"} if source == "Spotify" else {"ogg": "vorbis"}
     first = aliases.get(parts[0].lower(), parts[0].lower()) if parts else ""
     second = aliases.get(parts[1].lower(), parts[1].lower()) if len(parts) > 1 else ""
+    requested = second if parts and parts[0].isdecimal() and len(parts) > 1 else first
+    if requested in ALL_FORMATS and requested not in formats:
+        if requested in VIDEO_FORMATS:
+            raise ValueError("Video formats are only available for YouTube.")
+        raise ValueError(f"Unsupported format on {source}. Try: " + ", ".join(formats))
     if first in formats:
         codec = first
         query = query[len(parts[0]):].strip()
     elif len(parts) >= 2 and parts[0].isdecimal() and second in formats:
-        if len(parts[0]) > 3:
+        if second not in VIDEO_FORMATS and len(parts[0]) > 3:
             raise ValueError("Enter 32–320 kbps.")
         quality = int(parts[0])
         codec = second
         query = parts[2] if len(parts) == 3 else ""
     if not query:
-        raise ValueError("Paste a link. Type -h for help or -p for platforms.")
-    if source == ANY:
-        if query.startswith("spotify:"):
-            detected = "Spotify"
-        elif not query.startswith(("http://", "https://")):
-            raise ValueError("Paste a link. Type -p to list supported platforms.")
-        else:
-            detected = detect_source(query)
+        raise ValueError("Paste a link or type a song name. Type -h for help or -p for platforms.")
+    found = as_download_link(query) if source == ANY else ""
+    if found:
+        detected = "Spotify" if found.startswith("spotify:") else detect_source(found)
         if not detected:
             raise ValueError("That link is not supported. Type -p to list supported platforms.")
-        return parse_query(text if codec == prefs.codec(detected) else f"{codec} {query}", detected, prefs)
+        typed_quality = bool(parts) and parts[0].isdecimal() and second in formats
+        if typed_quality or quality != prefs.quality:
+            shown = f"{quality} {codec} {found}"
+        elif codec != prefs.codec(detected):
+            shown = f"{codec} {found}"
+        else:
+            shown = found
+        return parse_query(shown, detected, prefs)
     if codec not in formats:
         raise ValueError(f"Unsupported format on {source}. Try: " + ", ".join(formats))
+    if codec in VIDEO_FORMATS:
+        if source not in (ANY, "Youtube"):
+            raise ValueError("Video formats are only available for YouTube.")
+        typed_height = bool(parts) and parts[0].isdecimal() and second in formats
+        if typed_height:
+            if not 144 <= quality <= 4320:
+                raise ValueError("Enter a video height from 144 to 4320.")
+        else:
+            quality = 0
+        return quality, codec, query
     if not formats[codec][1]:
         quality = 0
     elif not 32 <= quality <= 320:
@@ -164,6 +192,21 @@ def ask_query(source, prefs):
         return parse_query(line, source, prefs)
 
 
+def spotify_login_ok(client_id, client_secret):
+    import base64
+    token = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
+    request = urllib.request.Request(
+        "https://accounts.spotify.com/api/token",
+        data=urllib.parse.urlencode({"grant_type": "client_credentials"}).encode(),
+        headers={"Authorization": f"Basic {token}", "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
 def load_spotdl():
     global _spotdl
     if _spotdl is None:
@@ -172,6 +215,9 @@ def load_spotdl():
 
         client_id, client_secret = spotify_config.credentials()
         custom = bool(client_id and client_secret)
+        if custom and not spotify_login_ok(client_id, client_secret):
+            print("Saved Spotify credentials were rejected. Using SpotDL defaults for this session.")
+            custom = False
         _spotdl = Spotdl(
             client_id=client_id if custom else DEFAULT_CONFIG["client_id"],
             client_secret=client_secret if custom else DEFAULT_CONFIG["client_secret"],
@@ -244,17 +290,19 @@ def printPlatforms():
     print("\nSUPPORTED PLATFORMS:\n")
     for name in MENU:
         print(f"  {name}")
-    print("\nPaste a link from one of these. Type -p or -platforms to show this list again.\n")
+    print("\nPaste a link from one of these, or type a song name. Type -p or -platforms to show this list again.\n")
 
 
 def printHelp(source):
     print("""
 
 SYNTAX:
-    <URL>                              use saved format and quality
-    <format> <URL>                     change format for this download
-    <quality> <format> <URL>           override both for this download
+    <URL or song name>                 use saved format and quality
+    <format> <URL or song name>        change format for this download
+    <quality> <format> <URL or name>   override both for this download
     -p, -platforms                     list supported platforms
+
+  A song name asks which searchable platform to use.
 
 
 SUPPORTED DOWNLOAD FORMATS:
@@ -265,6 +313,9 @@ SUPPORTED DOWNLOAD FORMATS:
     print("  Spotify")
     for name, (desc, lossy) in SPOTIFY_FORMATS.items():
         print(f"    {name:<10}{desc:<30}{'Lossy' if lossy else 'Lossless'}")
+    print("  YouTube video")
+    for name, (desc, _) in VIDEO_FORMATS.items():
+        print(f"    {name:<10}{desc}")
 
     print("""
 QUALITY:
@@ -275,6 +326,7 @@ QUALITY:
   128       128 kbps
 
   For FLAC, ALAC and WAV, quality is ignored.
+  For YouTube video, quality is ignored unless you type a height first, e.g. 720 mp4 <link>.
   Change the default bitrate in Settings → Download quality.
 """)
     print("""  MP3, M4A, AAC and Vorbis also support quality values from 0 to 10,
@@ -289,6 +341,26 @@ QUALITY:
 
 =========================================================
 """)
+
+
+def youtube_video_options(height, fileForm, template):
+    limit = f"[height<={height}]" if height else ""
+    if fileForm == "mp4":
+        selected = (f"bestvideo{limit}[ext=mp4]+bestaudio[ext=m4a]/best{limit}[ext=mp4]/"
+                    f"bestvideo{limit}+bestaudio/best{limit}/best")
+    elif fileForm == "webm":
+        selected = (f"bestvideo{limit}[ext=webm]+bestaudio[ext=webm]/best{limit}[ext=webm]/"
+                    f"bestvideo{limit}+bestaudio/best{limit}/best")
+    else:
+        selected = f"bestvideo{limit}+bestaudio/best{limit}/best"
+    return {
+        "format": selected,
+        "merge_output_format": fileForm,
+        "quiet": True,
+        "no_warnings": True,
+        "outtmpl": str(template),
+        "postprocessors": [{"key": "FFmpegMetadata"}],
+    }
 
 
 def youtube_audio_options(quality, fileForm, template, *, artwork=True):
@@ -317,19 +389,43 @@ def youtube_tracks(link):
     if not searching and "list=" not in link and "/playlist" not in link:
         return single
 
+    if searching:
+        rows = []
+        try:
+            from ytmusicapi import YTMusic
+            music = YTMusic()
+            for kind in ("songs", "videos"):
+                for item in music.search(link, filter=kind)[:6]:
+                    video_id = item.get("videoId")
+                    if not video_id:
+                        continue
+                    artists = item.get("artists") or []
+                    if isinstance(artists, str):
+                        artist = artists
+                    else:
+                        artist = ", ".join(part.get("name") or "" for part in artists if isinstance(part, dict) and part.get("name"))
+                    rows.append((item.get("title") or "", artist, f"https://www.youtube.com/watch?v={video_id}"))
+        except Exception:
+            rows = []
+        if not rows:
+            import yt_dlp
+            with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "logger": QuietLogger()}) as client:
+                info = client.extract_info(f"ytsearch8:{link}", download=False)
+            for entry in (info or {}).get("entries") or []:
+                if entry and entry.get("id"):
+                    rows.append((entry.get("title") or "", entry.get("channel") or entry.get("uploader") or "",
+                                 f"https://www.youtube.com/watch?v={entry['id']}"))
+        picked = pick_search_match(link, rows)
+        if not picked:
+            return []
+        score, title, artist, url = picked
+        return [Track(title or url, url, score=score, query=link, preview_url=url,
+                      message=f"Search: {link} · {artist}".strip(" ·"))]
+
     import yt_dlp
     with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True, "logger": QuietLogger()}) as client:
-        info = client.extract_info(f"ytsearch1:{link}" if searching else link, download=False)
+        info = client.extract_info(link, download=False)
     entries = info.get("entries") or []
-    if searching:
-        entry = next((item for item in entries if item and item.get("id")), None)
-        if not entry:
-            return []
-        title = entry.get("title") or ""
-        artist = entry.get("channel") or entry.get("uploader") or ""
-        url = f"https://www.youtube.com/watch?v={entry['id']}"
-        return [Track(title or url, url, score=search_score(link, title, artist), query=link,
-                      preview_url=url, message=f"Search: {link} · Channel: {artist}")]
     if info.get("_type") != "playlist":
         return single
 
@@ -350,16 +446,36 @@ def youtube_tracks(link):
     return tracks
 
 
-def youtube_progress(data, stop):
+def youtube_progress(data, stop, video=False):
     if stop.is_set():
         raise InterruptedError("Cancelled")
     total = data.get("total_bytes") or data.get("total_bytes_estimate")
     if data["status"] == "finished":
-        return "Converting"
+        return "Merging" if video else "Converting"
     if total and total > 0 and data.get("downloaded_bytes") is not None:
         percent = max(0, min(100, int(100 * data["downloaded_bytes"] / total)))
         return f"Downloading {percent}%"
     return "Downloading"
+
+
+def remux_video(path, codec):
+    import subprocess
+
+    target = path.with_suffix(f".{codec}")
+    copied = subprocess.run(
+        ["ffmpeg", "-y", "-i", str(path), "-c", "copy", str(target)],
+        capture_output=True, text=True,
+    )
+    if copied.returncode or not target.is_file() or not target.stat().st_size:
+        encoded = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(path), str(target)],
+            capture_output=True, text=True,
+        )
+        if encoded.returncode or not target.is_file() or not target.stat().st_size:
+            raise RuntimeError(f"Could not save the video as {codec}.")
+    if path != target and path.exists():
+        path.unlink()
+    return target
 
 
 def youtube_download(job, stop, quality, codec, folder, prefs):
@@ -370,19 +486,22 @@ def youtube_download(job, stop, quality, codec, folder, prefs):
             artist = info.get("artist") or (info.get("uploader") or info.get("channel") or "").removesuffix(" - Topic")
             set_filename(job, prefs, folder, codec, artist, info.get("track") or info.get("title"))
 
+    video = codec in VIDEO_FORMATS
+
     def progress(data):
         job.name = data.get("info_dict", {}).get("title") or job.name
-        job.progress = youtube_progress(data, stop)
+        job.progress = youtube_progress(data, stop, video)
 
     def postprocess(data):
         if data["status"] == "started":
             job.progress = {"ExtractAudio": "Converting", "Metadata": "Adding tags",
                             "EmbedThumbnail": "Adding artwork"}.get(data["postprocessor"], "Finishing")
 
-    job.progress = "Getting audio"
+    job.progress = "Getting video" if video else "Getting audio"
     paths = []
     template = Path(str(folder).replace("%", "%%")) / "track.%(ext)s"
-    options = youtube_audio_options(quality, codec, template, artwork=prefs.artwork)
+    options = (youtube_video_options(quality, codec, template) if video
+               else youtube_audio_options(quality, codec, template, artwork=prefs.artwork))
     options.update(
         logger=QuietLogger(), noplaylist=True, playlistend=1,
         match_filter=filename,
@@ -393,14 +512,17 @@ def youtube_download(job, stop, quality, codec, folder, prefs):
     with yt_dlp.YoutubeDL(options) as client:
         info = client.extract_info(audio_url, download=True)
     if not info or len(paths) != 1:
-        raise RuntimeError("No audio found for this song.")
+        raise RuntimeError("No video found for this link." if video else "No audio found for this song.")
     remember_source(job, info.get("webpage_url") or audio_url)
     filename(info)
     job.name = info.get("title") or job.name
+    path = Path(paths[0])
+    if video and path.suffix.lower() != f".{codec}":
+        path = remux_video(path, codec)
     artist = info.get("artist") or (info.get("uploader") or "").removesuffix(" - Topic")
-    if prefs.lyrics and codec != "aac":
+    if not video and prefs.lyrics and codec != "aac":
         job.lyrics_query = (info.get("track") or job.name, artist, info.get("duration"))
-    return Path(paths[0])
+    return path
 
 
 def add_youtube_lyrics(job):
@@ -698,8 +820,15 @@ def catalog_matches(job):
     matches = []
     for match in search_candidates(query):
         score = match.score
-        if song.get("duration") and match.duration and abs(match.duration - song["duration"]) > 7:
-            score = max(0, score - 25)
+        channel = match.channel.casefold()
+        if channel.endswith(" - topic") or channel.endswith("vevo"):
+            score = min(100, score + 6)
+        if song.get("duration") and match.duration:
+            delta = abs(match.duration - song["duration"])
+            if delta <= 3:
+                score = min(100, score + 4)
+            elif delta > 7:
+                score = max(0, score - 25)
         matches.append(Match(match.video_id, match.title, match.channel, match.duration, score))
     return sorted(matches, key=lambda match: match.score, reverse=True)
 
@@ -736,28 +865,61 @@ def catalogDownload(source, quality, fileForm, link, prefs):
                  add_youtube_lyrics, prefs)
 
 
+def choose_search_source(query):
+    menu = select(
+        f'Download "{query}" from:',
+        choices=[*searchable_sources(), "Back"],
+        pointer="👉",
+        use_search_filter=True,
+        use_jk_keys=False,
+    )
+
+    @menu.application.key_bindings.add("escape", eager=True)
+    def back(event):
+        event.app.exit()
+
+    selected = menu.ask()
+    return None if selected in (None, "Back") else selected
+
+
 def downloaderMenu():
     prefs = preferences()
-    print("Paste a link. Add a format first to override the default, e.g. flac <link>.")
+    print("Paste a link or type a song name. Add a format first to override the default, e.g. flac <link> or mp4 <youtube link>.")
     print("Type -p to list platforms, -h for help, or Esc to go back.")
-    params = ask_query(ANY, prefs)
-    if not params:
-        return
-    quality, file_form, link = params
-    source = "Spotify" if link.startswith("spotify:") else detect_source(link)
-    if not source:
-        print("That link is not supported. Type -p to list supported platforms.")
-        return
-    try:
-        require_source(source, link)
-    except ValueError as error:
-        print(error)
-        return
-    if source == "Youtube":
-        ytDownload(quality, file_form, link, prefs)
-    elif source == "Spotify":
-        spotiDownload(quality, "ogg" if file_form == "vorbis" else file_form, link, prefs)
-    elif source in DIRECT:
-        mediaDownload(source, quality, file_form, link, prefs)
-    elif source in CATALOG:
-        catalogDownload(source, quality, file_form, link, prefs)
+    while True:
+        params = ask_query(ANY, prefs)
+        if not params:
+            return
+        quality, file_form, link = params
+        if link.startswith(("http://", "https://", "spotify:")):
+            source = "Spotify" if link.startswith("spotify:") else detect_source(link)
+            if not source:
+                print("That link is not supported. Type -p to list supported platforms.")
+                continue
+        else:
+            source = choose_search_source(link)
+            if not source:
+                continue
+            if source == "Spotify":
+                file_form = "ogg" if file_form == "vorbis" else file_form
+                if file_form not in SPOTIFY_FORMATS:
+                    print(f"{file_form} is not available on Spotify.")
+                    continue
+            elif file_form == "ogg":
+                file_form = "vorbis"
+        if file_form in VIDEO_FORMATS and source != "Youtube":
+            print("Video formats are only available for YouTube.")
+            continue
+        try:
+            require_source(source, link)
+        except ValueError as error:
+            print(error)
+            continue
+        if source == "Youtube":
+            ytDownload(quality, file_form, link, prefs)
+        elif source == "Spotify":
+            spotiDownload(quality, "ogg" if file_form == "vorbis" else file_form, link, prefs)
+        elif source in DIRECT:
+            mediaDownload(source, quality, file_form, link, prefs)
+        elif source in CATALOG:
+            catalogDownload(source, quality, file_form, link, prefs)
